@@ -1,0 +1,18 @@
+# Secrets: the real API key lives only in .env on each PC (copy .env.example)
+.env
+
+# Check history, prices, deliveries and master data (business data - stays on the PC)
+data/
+
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local editor / tool settings
+.claude/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

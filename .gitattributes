@@ -1,0 +1,10 @@
+# Keep documents byte-for-byte (no line-ending changes)
+*.pdf  binary
+*.xlsx binary
+*.xlsm binary
+*.png  binary
+*.jpg  binary
+
+# Windows launchers need CRLF line endings
+*.bat  text eol=crlf
+*.ps1  text eol=crlf

@@ -1,0 +1,366 @@
+"""Delivery check (modules 5 and 7).
+
+Step 1: the supplier invoice and the deli note (delivery order) must agree, item by item.
+Step 2: the agreed quantities are deducted from the PO. For each PO item: ordered qty, each delivery
+(uploaded now + saved earlier for the same PO), cumulative delivered, remaining balance and progress %.
+Quantities are compared in the PO line's unit (PCS or CTN); the other unit is converted with pieces per carton.
+"""
+from typing import Any, Dict, List, Optional
+
+from . import db
+from .master_data import similarity
+from .schemas import DeliveryOrder, Invoice, LineMatch, PurchaseOrder
+from .validation import (_alnum, _check, _fmt_num, _norm_uom, _worst, invoice_label, item_key, pcs_per_carton,
+                         qty_in, unit_values)
+
+EPS = 1e-6
+ITEM_STATUS = {"over": "fail", "complete": "pass", "partial": "info", "open": "info", "unknown": "warn"}
+
+
+def _line_unit(po_line) -> str:
+    u = _norm_uom(po_line.uom)
+    if u in ("PCS", "CTN"):
+        return u
+    if po_line.qty_pcs is not None:
+        return "PCS"
+    if po_line.qty_ctn is not None:
+        return "CTN"
+    return u or "UNIT"
+
+
+def _qty_as(line, unit: str, pack: Optional[int]):
+    """Quantity of a PO/DO line in `unit` -> (qty, converted, assumed_unit)."""
+    if unit in ("PCS", "CTN"):
+        vals = unit_values(line)
+        known = vals.get("PCS", {}).get("qty") is not None or vals.get("CTN", {}).get("qty") is not None
+        q, conv = qty_in(vals, unit, pack)
+        return q, conv, (q is not None and not known)
+    return line.qty, False, False
+
+
+def _convert(qty: Optional[float], from_u: Optional[str], to_u: str, pack: Optional[int]) -> Optional[float]:
+    if qty is None:
+        return None
+    if from_u == to_u or not from_u:
+        return qty
+    if pack and from_u == "CTN" and to_u == "PCS":
+        return qty * pack
+    if pack and from_u == "PCS" and to_u == "CTN":
+        return qty / pack
+    return None
+
+
+def _other_unit(qty: Optional[float], unit: str, pack: Optional[int]) -> Optional[Dict[str, Any]]:
+    if qty is None or not pack or unit not in ("PCS", "CTN"):
+        return None
+    return {"qty": round(qty / pack, 2), "unit": "CTN"} if unit == "PCS" else {"qty": qty * pack, "unit": "PCS"}
+
+
+def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List[LineMatch]],
+                 previous_rows: List[Dict[str, Any]], packs: Optional[List[Optional[float]]] = None,
+                 invoices: Optional[List[Invoice]] = None, inv_matches: Optional[List[LineMatch]] = None,
+                 notices: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
+    """Delivery check.
+
+    Step 1: supplier invoice(s) vs deli note(s), item by item (description and quantity).
+    Step 2: only quantities on which BOTH documents agree are deducted from the PO balance, together with
+    deliveries saved earlier for the same PO.
+
+    `packs`: pieces per carton per PO line from the master data (PcsPerCtn); packing size is the fallback.
+    `invoices`: None = old flow without invoices (deli note quantities are counted directly).
+    `inv_matches`: PO line per invoice line, indexed over the lines of all invoices in order.
+    """
+    pkey = db.po_key(po.po_no, po.sap_po_no)
+    po_ids = [x for x in (_alnum(po.po_no), _alnum(po.sap_po_no)) if x]
+
+    items: List[Dict[str, Any]] = []
+    for j, pl in enumerate(po.lines):
+        pack = (packs[j] if packs and j < len(packs) else None) or pcs_per_carton(pl.packing_size)
+        unit = _line_unit(pl)
+        ordered, _, _ = _qty_as(pl, unit, pack)
+        items.append({"po_index": j, "sap_code": pl.sap_code, "description": pl.description,
+                      "packing_size": pl.packing_size, "pack": pack, "unit": unit, "ordered": ordered,
+                      "key": item_key(pl.sap_code, pl.description), "deliveries": []})
+
+    def po_ref_check(ref_text: Optional[str], doc: str) -> Dict[str, str]:
+        ref = _alnum(ref_text)
+        if not ref:
+            return _check("PO reference", "warn", f"No PO number found on the {doc}")
+        if any(p in ref or ref in p for p in po_ids):
+            return _check("PO reference", "pass", f"References {ref_text}")
+        return _check("PO reference", "fail",
+                      f"References {ref_text}, PO is {po.po_no or ''} {po.sap_po_no or ''}".strip())
+
+    do_reports: List[Dict[str, Any]] = []
+    save_rows: List[Dict[str, Any]] = []
+    unmatched: List[Dict[str, Any]] = []
+    do_lines: List[Dict[str, Any]] = []
+    seen: set = set()
+    previous_by_do = {}
+    for r in previous_rows:
+        previous_by_do.setdefault(db._norm_do(r["do_no"]), r)
+
+    # ---- deli notes: lines matched to PO items (deducted later, once the invoice agrees)
+    for d_idx, (do, do_matches) in enumerate(zip(dos, matches)):
+        do_id = do.do_no or do.source_file or f"DO {d_idx + 1}"
+        norm = _alnum(do_id)
+        checks: List[Dict[str, str]] = []
+        rep = {"do_no": do_id, "do_date": do.do_date, "file": do.source_file, "supplier": do.supplier_name,
+               "po_reference": do.po_reference, "is_handwritten": do.is_handwritten, "notes": do.notes,
+               "lines": len(do.lines), "matched": 0, "counted": 0, "skipped": False, "checks": checks}
+        if norm in seen:
+            checks.append(_check("Duplicate", "warn", f"{do_id} was uploaded more than once - counted once"))
+            rep["skipped"] = True
+            rep["status"] = "warn"
+            do_reports.append(rep)
+            continue
+        seen.add(norm)
+        if norm in previous_by_do:
+            prev = previous_by_do[norm]
+            checks.append(_check("History", "info",
+                                 f"{do_id} was already saved on {prev['check_created_at'][:10]} - this upload replaces it"))
+        checks.append(po_ref_check(do.po_reference, "deli note"))
+        if do.is_handwritten:
+            checks.append(_check("Document", "info", "Handwritten deli note - verify figures marked unclear"))
+        if do.notes:
+            checks.append(_check("AI notes", "info", do.notes))
+
+        by_line = {m.invoice_index: m for m in do_matches}
+        for i, dl in enumerate(do.lines):
+            m = by_line.get(i)
+            pidx = m.po_index if m else None
+            if pidx is None or not 0 <= pidx < len(items):
+                unmatched.append({"source": "Deli note", "do_no": do_id, "description": dl.description, "qty": dl.qty,
+                                  "uom": dl.uom, "reason": m.reason if m else "Not matched"})
+                checks.append(_check("Item", "fail", f"{dl.description}: not on the PO"))
+                continue
+            it = items[pidx]
+            q, conv, assumed = _qty_as(dl, it["unit"], it["pack"])
+            if q is None:
+                checks.append(_check("Quantity", "warn",
+                                     f"{dl.description}: cannot read the delivered quantity in {it['unit']}"))
+                continue
+            if assumed and dl.uom:
+                checks.append(_check("Unit", "warn",
+                                     f"{dl.description}: unit '{dl.uom}' is not PCS/CTN - counted as {it['unit']}"))
+            if dl.unclear:
+                checks.append(_check("Readability", "warn",
+                                     f"{dl.description}: AI was not confident reading this line"))
+            rep["matched"] += 1
+            do_lines.append({"rep": rep, "do_no": do_id, "do_date": do.do_date, "pidx": pidx, "qty": q, "conv": conv,
+                             "line": dl})
+        do_reports.append(rep)
+
+    # ---- supplier invoices: lines matched to PO items
+    use_invoices = invoices is not None
+    inv_reports: List[Dict[str, Any]] = []
+    inv_lines: List[Dict[str, Any]] = []
+    header: List[Dict[str, str]] = [n for n in (notices or []) if not n.get("group")]
+    if use_invoices:
+        by_inv = {m.invoice_index: m for m in (inv_matches or [])}
+        i = -1
+        for k, inv in enumerate(invoices):
+            label = invoice_label(inv, k)
+            checks = [po_ref_check(inv.po_reference, "invoice")]
+            checks += [{kk: v for kk, v in n.items() if kk != "group"} for n in (notices or []) if n.get("group") == label]
+            if inv.is_handwritten:
+                checks.append(_check("Document", "info", "Handwritten invoice - verify figures marked unclear"))
+            if inv.notes:
+                checks.append(_check("AI notes", "info", inv.notes))
+            rep = {"invoice_no": label, "invoice_date": inv.invoice_date, "files": inv.source_files,
+                   "total": inv.total_amount, "currency": inv.currency, "lines": len(inv.lines), "matched": 0,
+                   "checks": checks}
+            for line in inv.lines:
+                i += 1
+                m = by_inv.get(i)
+                pidx = m.po_index if m else None
+                if pidx is None or not 0 <= pidx < len(items):
+                    unmatched.append({"source": "Invoice", "do_no": label, "description": line.description,
+                                      "qty": line.qty, "uom": line.uom, "reason": m.reason if m else "Not matched"})
+                    checks.append(_check("Item", "fail", f"{line.description}: not on the PO"))
+                    continue
+                it = items[pidx]
+                q, _, _ = _qty_as(line, it["unit"], it["pack"])
+                if line.unclear:
+                    checks.append(_check("Readability", "warn",
+                                         f"{line.description}: AI was not confident reading this line"))
+                rep["matched"] += 1
+                inv_lines.append({"label": label, "pidx": pidx, "qty": q, "line": line})
+            rep["status"] = _worst([c["status"] for c in checks])
+            inv_reports.append(rep)
+        if not invoices:
+            header.append(_check("Supplier invoice", "warn",
+                                 "No supplier invoice uploaded - deli note quantities were deducted without the invoice check"))
+
+    # ---- step 1: invoice vs deli note, per PO item
+    reconcile: List[Dict[str, Any]] = []
+    if use_invoices and invoices:
+        counted = set()
+        for p in sorted({x["pidx"] for x in do_lines} | {x["pidx"] for x in inv_lines}):
+            it = items[p]
+            dls = [x for x in do_lines if x["pidx"] == p]
+            ils = [x for x in inv_lines if x["pidx"] == p]
+            dq = sum(x["qty"] for x in dls) if dls and all(x["qty"] is not None for x in dls) else None
+            iq = sum(x["qty"] for x in ils) if ils and all(x["qty"] is not None for x in ils) else None
+            u = it["unit"]
+            if not ils:
+                state, status = "no_invoice", "fail"
+                note = f"On the deli note ({_fmt_num(dq)} {u}) but not on the supplier invoice - not deducted"
+            elif not dls:
+                state, status = "no_deli", "fail"
+                note = f"On the invoice ({_fmt_num(iq)} {u}) but not on any deli note - nothing delivered"
+            elif dq is None or iq is None:
+                state, status = "unknown", "warn"
+                note = "Quantity could not be read on both documents - not deducted, check manually"
+            elif abs(dq - iq) <= 1e-4:
+                state, status = "match", "pass"
+                note = f"Invoice and deli note agree: {_fmt_num(dq)} {u} - deducted from the PO"
+                counted.add(p)
+            else:
+                state, status = "mismatch", "fail"
+                note = (f"Invoice {_fmt_num(iq)} {u} vs deli note {_fmt_num(dq)} {u} "
+                        f"(difference {_fmt_num(abs(iq - dq))}) - not deducted until they agree")
+            sim = max((similarity(a["line"].description, b["line"].description) for a in ils for b in dls), default=None)
+            if sim is None:
+                desc_state, desc_status = None, None
+            elif sim >= 0.97:
+                desc_state, desc_status = "same", "pass"
+            elif sim >= 0.8:
+                desc_state, desc_status = "similar", "pass"
+            else:
+                desc_state, desc_status = "different", "warn"
+            reconcile.append({
+                "po_index": p, "description": it["description"], "sap_code": it["sap_code"], "unit": u,
+                "pack": it["pack"], "invoice_qty": iq, "deli_qty": dq,
+                "invoice_alt": _other_unit(iq, u, it["pack"]), "deli_alt": _other_unit(dq, u, it["pack"]),
+                "invoice_desc": [x["line"].description for x in ils], "deli_desc": [x["line"].description for x in dls],
+                "invoices": sorted({x["label"] for x in ils}), "deli_notes": sorted({x["do_no"] for x in dls}),
+                "state": state, "status": status, "note": note, "desc_state": desc_state, "desc_status": desc_status,
+                "counted": p in counted,
+            })
+    else:
+        counted = {x["pidx"] for x in do_lines}  # old flow: deli note quantities count directly
+
+    # ---- step 2: deduct the agreed quantities from the PO
+    for x in do_lines:
+        if x["pidx"] not in counted:
+            continue
+        it, dl = items[x["pidx"]], x["line"]
+        x["rep"]["counted"] += 1
+        it["deliveries"].append({"do_no": x["do_no"], "do_date": x["do_date"], "qty": x["qty"], "source": "upload",
+                                 "converted": x["conv"], "unclear": dl.unclear, "batch_no": dl.batch_no,
+                                 "mfg_date": dl.mfg_date, "exp_date": dl.exp_date})
+        save_rows.append({"po_key": pkey, "do_no": x["do_no"], "do_date": x["do_date"], "item_key": it["key"],
+                          "sap_code": it["sap_code"], "description": it["description"], "qty": x["qty"],
+                          "unit": it["unit"]})
+    for rep in do_reports:
+        if not rep["skipped"] and use_invoices and invoices and rep["matched"] > rep["counted"]:
+            rep["checks"].append(_check("Not deducted", "warn",
+                                        f"{rep['matched'] - rep['counted']} line(s) not deducted - the invoice does not agree"))
+        rep.setdefault("status", None)
+        if not rep["skipped"]:
+            rep["status"] = _worst([c["status"] for c in rep["checks"]])
+
+    # Deliveries saved earlier for this PO (excluding DOs uploaded now)
+    previous_dos: Dict[str, Dict[str, Any]] = {}
+    for r in previous_rows:
+        if db._norm_do(r["do_no"]) in seen:
+            continue
+        for it in items:
+            if it["key"] != r["item_key"]:
+                continue
+            q = _convert(r["qty"], r["unit"], it["unit"], it["pack"])
+            if q is None:
+                continue
+            it["deliveries"].append({"do_no": r["do_no"], "do_date": r["do_date"], "qty": q, "source": "history",
+                                     "check_id": r["check_id"], "saved_at": r["check_created_at"]})
+            previous_dos.setdefault(r["do_no"], {"do_no": r["do_no"], "do_date": r["do_date"],
+                                                 "check_id": r["check_id"], "saved_at": r["check_created_at"]})
+            break
+
+    # Totals per item
+    for it in items:
+        it["deliveries"].sort(key=lambda d: (d.get("do_date") or "", d["do_no"] or ""))
+        delivered = sum(d["qty"] for d in it["deliveries"])
+        it["delivered"] = delivered
+        ordered = it["ordered"]
+        if ordered is None or ordered <= 0:
+            it.update(remaining=None, progress=None, state="unknown")
+        else:
+            it["remaining"] = ordered - delivered
+            it["progress"] = round(delivered / ordered * 100, 1)
+            if delivered > ordered + EPS:
+                it["state"] = "over"
+            elif abs(delivered - ordered) <= EPS:
+                it["state"] = "complete"
+            elif delivered > 0:
+                it["state"] = "partial"
+            else:
+                it["state"] = "open"
+        it["status"] = ITEM_STATUS[it["state"]]
+        it["ordered_alt"] = _other_unit(ordered, it["unit"], it["pack"])
+        it["delivered_alt"] = _other_unit(delivered, it["unit"], it["pack"])
+        it["remaining_alt"] = _other_unit(it["remaining"], it["unit"], it["pack"])
+        if it["state"] == "over":
+            it["remark"] = f"Over-delivered by {_fmt_num(-it['remaining'])} {it['unit']}"
+        elif it["state"] == "complete":
+            it["remark"] = "Fully delivered"
+        elif it["state"] == "partial":
+            it["remark"] = f"Balance {_fmt_num(it['remaining'])} {it['unit']} still to deliver"
+        elif it["state"] == "open":
+            it["remark"] = "Not delivered yet"
+        else:
+            it["remark"] = "Ordered quantity unknown - check the PO"
+
+    # Overall progress: weighted by pieces when every item can be expressed in PCS, else average of items
+    pcs_pairs = []
+    for it in items:
+        o = _convert(it["ordered"], it["unit"], "PCS", it["pack"])
+        d = _convert(it["delivered"], it["unit"], "PCS", it["pack"])
+        pcs_pairs.append((o, d))
+    if items and all(o for o, _ in pcs_pairs):
+        tot_o = sum(o for o, _ in pcs_pairs)
+        tot_d = sum(min(d, o) for o, d in pcs_pairs)
+        progress = tot_d / tot_o * 100
+        totals = {"ordered_pcs": tot_o, "delivered_pcs": sum(d for _, d in pcs_pairs),
+                  "remaining_pcs": max(tot_o - tot_d, 0)}
+    else:
+        known = [min(it["progress"], 100) for it in items if it["progress"] is not None]
+        progress = sum(known) / len(known) if known else 0.0
+        totals = None
+
+    states = {k: 0 for k in ITEM_STATUS}
+    for it in items:
+        states[it["state"]] += 1
+    overall = _worst([r["status"] for r in do_reports] + [r["status"] for r in inv_reports]
+                     + [r["status"] for r in reconcile] + [r["desc_status"] for r in reconcile if r["desc_status"]]
+                     + [c["status"] for c in header] + [it["status"] for it in items])
+    differ = sum(1 for r in reconcile if r["state"] != "match")
+    if states["over"]:
+        headline = "Over-delivery detected"
+    elif differ:
+        headline = "Invoice and deli note do not agree"
+    elif items and states["complete"] == len(items):
+        headline = "PO fully delivered"
+    elif states["complete"] or states["partial"]:
+        headline = "Delivery in progress"
+    else:
+        headline = "No deliveries matched yet"
+
+    return {
+        "overall": overall,
+        "headline": headline,
+        "progress": round(progress, 1),
+        "totals": totals,
+        "states": states,
+        "items": items,
+        "dos": do_reports,
+        "invoices": inv_reports,
+        "invoice_check": bool(use_invoices and invoices),
+        "reconcile": reconcile,
+        "reconcile_summary": {"items": len(reconcile), "match": len(reconcile) - differ, "differ": differ},
+        "header_checks": header,
+        "previous_dos": list(previous_dos.values()),
+        "unmatched": unmatched,
+        "_save_rows": save_rows,
+    }

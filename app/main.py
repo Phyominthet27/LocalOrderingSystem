@@ -1,0 +1,311 @@
+"""Local Order Document Verification - web server.
+
+Run:  python -m uvicorn app.main:app --port 8000   (or double-click "Start Local Order System.bat")
+"""
+import asyncio
+import datetime as dt
+import hashlib
+import logging
+import os
+import re
+from typing import List, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import config, db, delivery, master_data, price_history
+
+if os.environ.get("MOCK_AI") == "1":
+    from . import mock_ai as ai
+else:
+    from . import ai
+from .packing_list import build_packing_list
+from .po_reader import spreadsheet_to_text
+from .schemas import Invoice, PackingListRequest, PurchaseOrder, ValidateRequest
+from .validation import group_invoices, validate
+
+log = logging.getLogger("local_order")
+app = FastAPI(title="Local Order Document Verification")
+STATIC = config.BASE_DIR / "app" / "static"
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+async def _read_upload(f: UploadFile) -> bytes:
+    data = await f.read()
+    if not data:
+        raise HTTPException(400, f"{f.filename} is empty.")
+    if len(data) > config.MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(400, f"{f.filename} is larger than {config.MAX_UPLOAD_MB} MB.")
+    return data
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/status")
+def status():
+    mock = os.environ.get("MOCK_AI") == "1"
+    return {"mock": mock, "api_key_set": mock or bool(os.environ.get("ANTHROPIC_API_KEY", "").startswith("sk-ant-")),
+            "model": config.CLAUDE_MODEL, "unusual_price_pct": config.UNUSUAL_PRICE_PCT, "master": db.master_meta()}
+
+
+class _KeyBody(BaseModel):
+    api_key: str
+
+
+@app.post("/api/settings/api-key")
+def set_api_key(body: _KeyBody):
+    """Save the Anthropic API key to .env (the server listens on localhost only)."""
+    key = body.api_key.strip()
+    if not re.fullmatch(r"sk-ant-[A-Za-z0-9_\-]{20,}", key):
+        raise HTTPException(400, "That does not look like an Anthropic API key (it should start with sk-ant-).")
+    config.save_env_value("ANTHROPIC_API_KEY", key)
+    os.environ["ANTHROPIC_API_KEY"] = key
+    if hasattr(ai, "reset_client"):
+        ai.reset_client()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- invoice check
+
+async def _match_invoices(po: PurchaseOrder, invoices: List[Invoice]):
+    """Match the lines of all invoices to the PO, using the shared master data when it exists."""
+    master = master_data.load_context(po, [i.supplier_name for i in invoices])
+    combined = Invoice(lines=[l for inv in invoices for l in inv.lines])
+    # allow_repeat: the same PO item may be on several invoices (or batches) - quantities are added up
+    matches = await ai.match_lines(po, combined, allow_repeat=True, hints=master.hints() if master else "")
+    if master:
+        matches = master.refine(matches, combined)
+    return matches, master
+
+
+@app.post("/api/check")
+async def check(po_file: UploadFile = File(...), invoice_files: Optional[List[UploadFile]] = File(None),
+                invoice_file: Optional[UploadFile] = File(None)):
+    """Read the PO + one or more invoice files with Claude, validate, compare prices, save to history."""
+    uploads = [f for f in (invoice_files or []) + ([invoice_file] if invoice_file else []) if f and f.filename]
+    if not uploads:
+        raise HTTPException(400, "Upload at least one supplier invoice.")
+    if len(uploads) > config.MAX_INVOICE_FILES:
+        raise HTTPException(400, f"Upload at most {config.MAX_INVOICE_FILES} invoice files at a time.")
+    po_bytes = await _read_upload(po_file)
+    files, notices, seen = [], [], {}
+    for f in uploads:
+        data = await _read_upload(f)
+        digest = hashlib.sha1(data).hexdigest()
+        if digest in seen:  # the very same file twice: read it once
+            notices.append({"check": "Duplicate file", "status": "warn",
+                            "detail": f"{f.filename} is the same file as {seen[digest]} - read once"})
+            continue
+        seen[digest] = f.filename
+        files.append((f.filename, data))
+    try:
+        po_text = spreadsheet_to_text(po_file.filename or "", po_bytes)
+        po, *read = await asyncio.gather(ai.extract_po(po_text), *[ai.extract_invoice(n, b) for n, b in files])
+        if not po.lines:
+            raise HTTPException(422, "No product lines were found in the PO file.")
+        invoices, grouped = group_invoices([(n, inv) for (n, _), inv in zip(files, read)])
+        if not any(inv.lines for inv in invoices):
+            raise HTTPException(422, "No product lines were found on the invoice(s).")
+        matches, master = await _match_invoices(po, invoices)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ai.AIError as e:
+        raise HTTPException(502, str(e))
+
+    report = validate(po, invoices, matches, master, notices + grouped)
+    price_records = price_history.compare_and_flag(po, invoices, report)
+    inv_nos = [i.invoice_no for i in invoices if i.invoice_no]
+    summary = {"lines": len(report["lines"]), **report["counts"], "unusual": report["unusual_prices"],
+               "invoice_no": ", ".join(inv_nos), "invoices": len(invoices)}
+    check_id = db.save_check("invoice", po.model_dump(), [i.model_dump() for i in invoices], report,
+                             [po_file.filename] + [f.filename for f in uploads], ", ".join(inv_nos), summary)
+    db.add_price_records(check_id, price_records)
+    return {"check_id": check_id, "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "po": po.model_dump(), "invoice": invoices[0].model_dump(),
+            "invoices": [i.model_dump() for i in invoices], "report": report}
+
+
+@app.post("/api/validate")
+async def revalidate(req: ValidateRequest):
+    """Re-run matching and checks after the reviewer corrects extracted values (not saved)."""
+    invoices = req.invoices or ([req.invoice] if req.invoice else [])
+    if not invoices:
+        raise HTTPException(400, "No invoice given.")
+    try:
+        matches, master = await _match_invoices(req.po, invoices)
+    except ai.AIError as e:
+        raise HTTPException(502, str(e))
+    return {"po": req.po.model_dump(), "invoices": [i.model_dump() for i in invoices],
+            "report": validate(req.po, invoices, matches, master)}
+
+
+@app.post("/api/packing-list")
+def packing_list(req: PackingListRequest):
+    if not req.lines:
+        raise HTTPException(400, "Packing list has no lines.")
+    content = build_packing_list(req)
+    if req.check_id:
+        db.save_packing_list(req.check_id, req.model_dump(exclude={"check_id"}))
+    po = re.sub(r"[^A-Za-z0-9_-]", "", req.header.po_no or req.header.sap_po_no or "PO") or "PO"
+    name = f"Packing List_{po}_{dt.date.today():%Y%m%d}.xlsx"
+    return Response(
+        content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+# ---------------------------------------------------------------- delivery check
+
+def _saved_po(check_id: int) -> PurchaseOrder:
+    saved = db.get_check(check_id)
+    if not saved or not saved.get("po"):
+        raise HTTPException(404, "The selected PO was not found in history.")
+    return PurchaseOrder.model_validate(saved["po"])
+
+
+@app.post("/api/delivery-check")
+async def delivery_check(
+    do_files: List[UploadFile] = File(...),
+    invoice_files: Optional[List[UploadFile]] = File(None),
+    po_file: Optional[UploadFile] = File(None),
+    po_check_id: Optional[int] = Form(None),
+    include_history: bool = Form(True),
+):
+    """Step 1: supplier invoice(s) vs deli note(s). Step 2: agreed quantities deducted from the PO balance.
+
+    Saved to history, so the next delivery for the same PO continues from the remaining balance.
+    """
+    if not do_files:
+        raise HTTPException(400, "Upload at least one deli note.")
+    if len(do_files) > config.MAX_DELIVERY_FILES:
+        raise HTTPException(400, f"Upload at most {config.MAX_DELIVERY_FILES} deli notes at a time.")
+    inv_uploads = [f for f in (invoice_files or []) if f and f.filename]
+    if len(inv_uploads) > config.MAX_INVOICE_FILES:
+        raise HTTPException(400, f"Upload at most {config.MAX_INVOICE_FILES} invoice files at a time.")
+    do_data = [(f.filename or f"DO{i + 1}.pdf", await _read_upload(f)) for i, f in enumerate(do_files)]
+    inv_data, notices, seen = [], [], {}
+    for f in inv_uploads:
+        data = await _read_upload(f)
+        digest = hashlib.sha1(data).hexdigest()
+        if digest in seen:
+            notices.append({"check": "Duplicate file", "status": "warn",
+                            "detail": f"{f.filename} is the same file as {seen[digest]} - read once"})
+            continue
+        seen[digest] = f.filename
+        inv_data.append((f.filename, data))
+
+    try:
+        if po_check_id:
+            po_task = asyncio.sleep(0, result=_saved_po(po_check_id))
+            po_name = f"PO from history #{po_check_id}"
+        elif po_file is not None and po_file.filename:
+            po_text = spreadsheet_to_text(po_file.filename, await _read_upload(po_file))
+            po_task = ai.extract_po(po_text)
+            po_name = po_file.filename
+        else:
+            raise HTTPException(400, "Upload the PO Excel file or choose a PO from history.")
+
+        results = await asyncio.gather(po_task, *[ai.extract_delivery_order(n, b) for n, b in do_data],
+                                       *[ai.extract_invoice(n, b) for n, b in inv_data])
+        po = results[0]
+        dos = list(results[1:1 + len(do_data)])
+        if not po.lines:
+            raise HTTPException(422, "No product lines were found in the PO.")
+        invoices, grouped = group_invoices([(n, inv) for (n, _), inv in zip(inv_data, results[1 + len(do_data):])])
+        master = master_data.load_context(po, [d.supplier_name for d in dos] + [i.supplier_name for i in invoices])
+        hints = master.hints() if master else ""
+        combined = Invoice(lines=[l for inv in invoices for l in inv.lines])
+        found = await asyncio.gather(*[ai.match_lines(po, d, allow_repeat=True, hints=hints) for d in dos],
+                                     ai.match_lines(po, combined, allow_repeat=True, hints=hints))
+        matches, inv_matches = list(found[:-1]), found[-1]
+        if master:
+            matches = [master.refine(m, d) for m, d in zip(matches, dos)]
+            inv_matches = master.refine(inv_matches, combined)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ai.AIError as e:
+        raise HTTPException(502, str(e))
+
+    previous = db.previous_deliveries(db.po_key(po.po_no, po.sap_po_no)) if include_history else []
+    packs = [master_data.pack_of(master.row(j)) for j in range(len(po.lines))] if master else None
+    report = delivery.build_report(po, dos, matches, previous, packs, invoices=invoices, inv_matches=inv_matches,
+                                   notices=notices + grouped)
+    save_rows = report.pop("_save_rows")
+    summary = {"progress": report["progress"], "items": len(report["items"]), **report["states"],
+               "dos": [d["do_no"] for d in report["dos"] if not d["skipped"]],
+               "invoices": [i["invoice_no"] for i in report["invoices"]],
+               "differ": report["reconcile_summary"]["differ"],
+               "previous_dos": len(report["previous_dos"])}
+    doc_no = ", ".join(summary["dos"])
+    check_id = db.save_check("delivery", po.model_dump(), [d.model_dump() for d in dos], report,
+                             [po_name] + [n for n, _ in inv_data] + [n for n, _ in do_data], doc_no, summary)
+    db.add_deliveries(check_id, save_rows)
+    return {"check_id": check_id, "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "po": po.model_dump(), "dos": [d.model_dump() for d in dos],
+            "invoices": [i.model_dump() for i in invoices], "report": report}
+
+
+@app.get("/api/po-status/{check_id}")
+def po_status(check_id: int):
+    """How much of a saved PO has been delivered so far (shown before the next delivery is checked)."""
+    po = _saved_po(check_id)
+    master = master_data.load_context(po)
+    packs = [master_data.pack_of(master.row(j)) for j in range(len(po.lines))] if master else None
+    rep = delivery.build_report(po, [], [], db.previous_deliveries(db.po_key(po.po_no, po.sap_po_no)), packs)
+    return {"po_no": po.po_no or po.sap_po_no, "supplier": po.supplier_name, "progress": rep["progress"],
+            "states": rep["states"], "deliveries": len(rep["previous_dos"]), "totals": rep["totals"],
+            "items": [{k: it[k] for k in ("description", "unit", "ordered", "delivered", "remaining", "progress", "state")}
+                      for it in rep["items"]]}
+
+
+# ---------------------------------------------------------------- history
+
+@app.get("/api/history")
+def history(q: str = "", kind: str = ""):
+    return db.list_checks(q, kind)
+
+
+@app.get("/api/history/{check_id}")
+def history_item(check_id: int):
+    item = db.get_check(check_id)
+    if not item:
+        raise HTTPException(404, "History record not found.")
+    return item
+
+
+@app.delete("/api/history/{check_id}")
+def history_delete(check_id: int):
+    if not db.delete_check(check_id):
+        raise HTTPException(404, "History record not found.")
+    return {"ok": True}
+
+
+@app.get("/api/pos")
+def pos():
+    """POs already read in earlier checks - pick one for the delivery check without re-uploading."""
+    return db.known_pos()
+
+
+# ---------------------------------------------------------------- product master data (shared)
+
+@app.get("/api/master")
+def master_get():
+    return {"meta": db.master_meta(), "items": db.master_rows()}
+
+
+@app.post("/api/master")
+async def master_upload(file: UploadFile = File(...)):
+    """Replace the shared master data with an uploaded Excel/CSV. Every user of this server then uses it."""
+    data = await _read_upload(file)
+    try:
+        rows, columns = master_data.parse_master(file.filename or "", data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    meta = db.replace_master(rows, file.filename or "master data", columns)
+    return {"meta": meta, "notes": master_data.upload_notes(rows)}

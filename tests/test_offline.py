@@ -1,0 +1,476 @@
+"""Offline tests (no API key needed): run with  .venv\\Scripts\\python -m pytest tests"""
+import asyncio
+import io
+import os
+import tempfile
+
+os.environ["MOCK_AI"] = "1"
+os.environ["LOCAL_ORDER_DB"] = os.path.join(tempfile.mkdtemp(), "test_history.db")
+
+import openpyxl  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import mock_ai  # noqa: E402
+from app.main import app  # noqa: E402
+from app.po_reader import spreadsheet_to_text  # noqa: E402
+from app.schemas import InvoiceLine, LineMatch  # noqa: E402
+from app.validation import pcs_per_carton, validate  # noqa: E402
+
+
+def test_pack_size():
+    assert pcs_per_carton("1x60") == 60
+    assert pcs_per_carton("1x60pcs") == 60
+    assert pcs_per_carton("12x24") == 288
+    assert pcs_per_carton("6x4x50g") == 24
+    assert pcs_per_carton(None) is None
+
+
+def _sample():
+    po = asyncio.run(mock_ai.extract_po(""))
+    inv = asyncio.run(mock_ai.extract_invoice("x.pdf", b""))
+    return po, inv
+
+
+def test_happy_path_with_partial_and_open_line():
+    po, inv = _sample()
+    rep = validate(po, inv, asyncio.run(mock_ai.match_lines(po, inv)))
+    l0, l1 = rep["lines"]
+    assert l0["status"] == "info"                     # 110 ctn x 60 = 6600 pcs, price 72000/60 = 1200
+    assert l1["status"] == "warn"                     # 40 ctn = 2400 of 3000 pcs -> partial delivery
+    assert any("balance 10 CTN" in c["detail"] for c in l1["checks"])   # price 72000 = PO CTN price -> compare in CTN
+    assert l0["compare"]["basis"] == "CTN"
+    assert rep["overall"] == "warn"
+    assert len(rep["not_delivered"]) == 1             # corn snack not delivered
+    d = rep["packing_list_draft"]["lines"][0]
+    # whole cartons only: Qty (Pcs) is just for the loose pieces of a part carton
+    assert d["qty_ctn"] == 110 and d["qty_pcs"] is None and d["sap_code"] == "4001111002"
+    v = l0["compare"]["po_view"]
+    assert v["ctn"] == 110 and v["pcs"] == 6600 and v["price_ctn"] == 72000 and v["price_pcs"] == 1200
+
+
+def test_over_delivery_and_price_change_fail():
+    po, inv = _sample()
+    inv.lines[0] = InvoiceLine(description="Moshi BBQ", qty=120, uom="CTN", unit_price=75000, amount=9000000,
+                               packing_size="1x60", mfg_date="2026-10-16", exp_date="2027-04-16")
+    rep = validate(po, inv, asyncio.run(mock_ai.match_lines(po, inv)))
+    checks = {c["check"]: c for c in rep["lines"][0]["checks"]}
+    assert checks["Quantity"]["status"] == "fail"
+    assert checks["Unit price"]["status"] == "fail"
+    assert rep["overall"] == "fail"
+
+
+def _one_line(inv_line):
+    from app.schemas import Invoice, POLine, PurchaseOrder
+    po = PurchaseOrder(po_no="P1", lines=[POLine(sap_code="1", description="Item", qty=6600, uom="PCS", packing_size="1x60",
+                                                 qty_pcs=6600, qty_ctn=110, price_pcs=680, price_ctn=1000)])
+    inv = Invoice(po_reference="P1", lines=[inv_line])
+    rep = validate(po, inv, [LineMatch(invoice_index=0, po_index=0, description_status="same", reason="ok")])
+    return rep["lines"][0], {c["check"]: c for c in rep["lines"][0]["checks"]}
+
+
+def test_price_basis_pcs_when_invoice_price_equals_po_pcs_price():
+    # User rule: PO has 680/pcs and 1000/ctn, invoice says 680 -> use 680, compare qty in PCS
+    line, checks = _one_line(InvoiceLine(description="Item", qty=6000, uom="PCS", unit_price=680, amount=4080000))
+    assert line["compare"]["basis"] == "PCS" and line["compare"]["po_price"] == 680
+    assert checks["Unit price"]["status"] == "pass"
+    assert "balance 600 PCS" in checks["Quantity"]["detail"]
+    assert "Line amount" not in checks
+
+
+def test_price_basis_ctn_when_invoice_price_equals_po_ctn_price():
+    # Invoice price 1000 with no unit printed -> matches PO CTN price, so qty is compared in CTN
+    line, checks = _one_line(InvoiceLine(description="Item", qty=110, uom=None, unit_price=1000, amount=110000))
+    assert line["compare"]["basis"] == "CTN"
+    assert checks["Quantity"]["status"] == "pass" and "110 CTN" in checks["Quantity"]["detail"]
+
+
+def test_price_not_equal_to_any_po_price_fails():
+    line, checks = _one_line(InvoiceLine(description="Item", qty=6600, uom="PCS", unit_price=690, amount=4554000))
+    assert checks["Unit price"]["status"] == "fail"
+    assert "680/PCS" in checks["Unit price"]["detail"] and "1,000/CTN" in checks["Unit price"]["detail"]
+
+
+def test_unmatched_invoice_line_fails():
+    po, inv = _sample()
+    rep = validate(po, inv, [LineMatch(invoice_index=0, po_index=0, description_status="same", reason="ok"),
+                             LineMatch(invoice_index=1, po_index=None, description_status="no_match", reason="Unknown item")])
+    assert rep["lines"][1]["status"] == "fail"
+
+
+def test_po_reader_xlsx():
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["PO No.", "HS261002"])
+    ws.append(["SAP Code", "Description", "Qty"])
+    ws.append(["4001111002", "Moshi", 6600])
+    buf = io.BytesIO()
+    wb.save(buf)
+    text = spreadsheet_to_text("po.xlsx", buf.getvalue())
+    assert "B1=HS261002" in text and "C3=6600" in text
+
+
+def test_end_to_end_api_and_excel():
+    client = TestClient(app)
+    wb = openpyxl.Workbook()
+    wb.active.append(["dummy", 1])
+    buf = io.BytesIO()
+    wb.save(buf)
+    r = client.post("/api/check", files={"po_file": ("po.xlsx", buf.getvalue()), "invoice_file": ("inv.pdf", b"%PDF-1.4")})
+    assert r.status_code == 200, r.text
+    draft = r.json()["report"]["packing_list_draft"]
+    draft["header"].update(remark="1st Time Delivery", deli_date="2026-11-05")
+    r = client.post("/api/packing-list", json=draft)
+    assert r.status_code == 200
+    ws = openpyxl.load_workbook(io.BytesIO(r.content))["Packing List (to WH)"]
+    assert ws["A2"].value == "Supplier Name " and ws["B2"].value == "Honesty"
+    assert ws["B4"].value == 22581
+    assert ws["B6"].value == "5 Nov'26"
+    assert ws["A10"].value == "SAP Code" and ws["G10"].value == "Sum of Arrival Qty (By Pcs)"
+    assert ws["A11"].value == "4001111002" and ws["F11"].value == 110 and ws["G11"].value is None
+    assert ws["A13"].value == "Grand Total" and ws["G13"].value == "=SUM(G11:G12)"
+    assert ws["D11"].value.year == 2026
+
+
+# ---------------------------------------------------------------- history, price history, delivery
+
+def _xlsx_bytes():
+    wb = openpyxl.Workbook()
+    wb.active.append(["dummy", 1])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_history_saved_and_packing_list_attached():
+    client = TestClient(app)
+    r = client.post("/api/check", files={"po_file": ("po.xlsx", _xlsx_bytes()), "invoice_file": ("inv.pdf", b"%PDF")})
+    data = r.json()
+    cid = data["check_id"]
+    assert "price_history" in data["report"]
+    hist = client.get("/api/history").json()
+    assert hist[0]["id"] == cid and hist[0]["kind"] == "invoice" and hist[0]["po_no"] == "HS261002"
+    draft = data["report"]["packing_list_draft"]
+    client.post("/api/packing-list", json={**draft, "check_id": cid})
+    item = client.get(f"/api/history/{cid}").json()
+    assert item["packing_list"]["lines"][0]["sap_code"] == "4001111002"
+    assert client.get("/api/history?kind=delivery").json() == [] or all(
+        h["kind"] == "delivery" for h in client.get("/api/history?kind=delivery").json())
+
+
+def test_unusual_price_change_flagged_red():
+    from app import db, price_history
+    po = asyncio.run(mock_ai.extract_po(""))
+    inv = asyncio.run(mock_ai.extract_invoice("x.pdf", b""))
+    matches = asyncio.run(mock_ai.match_lines(po, inv))
+    inv.invoice_no = "PRICE-TEST-1"
+    rep1 = validate(po, inv, matches)
+    recs = price_history.compare_and_flag(po, inv, rep1)
+    cid = db.save_check("invoice", po.model_dump(), [inv.model_dump()], rep1, [], inv.invoice_no, {})
+    db.add_price_records(cid, recs)
+
+    # Next invoice: BBQ carton price 72,000 -> 82,000 (+13.9%), PO updated to the same new price
+    inv2 = inv.model_copy(deep=True)
+    inv2.invoice_no = "PRICE-TEST-2"
+    inv2.lines[0].unit_price = 82000
+    inv2.lines[0].amount = 82000 * 110
+    po2 = po.model_copy(deep=True)
+    po2.lines[0].price_ctn = 82000
+    rep2 = validate(po2, inv2, matches)
+    price_history.compare_and_flag(po2, inv2, rep2)
+    bbq = next(r for r in rep2["price_history"] if r["sap_code"] == "4001111002")
+    assert bbq["unusual"] and bbq["trend"] == "up" and bbq["change_pct"] == 13.89
+    assert bbq["last"]["price"] == 72000
+    assert any(c["check"] == "Price history" for c in rep2["lines"][0]["checks"])
+    seaweed = next(r for r in rep2["price_history"] if r["sap_code"] == "4001111003")
+    assert seaweed["trend"] == "same" and not seaweed["unusual"]
+
+
+def test_delivery_progress_multiple_files_and_history():
+    client = TestClient(app)
+    files = [("do_files", ("DO-001.pdf", b"%PDF")), ("do_files", ("DO-002.pdf", b"%PDF")),
+             ("po_file", ("po.xlsx", _xlsx_bytes()))]
+    r = client.post("/api/delivery-check", files=files, data={"include_history": "true"})
+    assert r.status_code == 200, r.text
+    rep = r.json()["report"]
+    bbq, seaweed, corn = rep["items"]
+    # BBQ ordered 6600 PCS; DO-001 60 ctn + DO-002 50 ctn = 110 ctn = 6600 pcs -> complete
+    assert bbq["unit"] == "PCS" and bbq["delivered"] == 6600 and bbq["state"] == "complete"
+    # Seaweed 1200 + 1200 of 3000 -> partial, balance 600, 80%
+    assert seaweed["remaining"] == 600 and seaweed["progress"] == 80.0 and seaweed["state"] == "partial"
+    assert corn["state"] == "open" and corn["remaining"] == 5000
+    assert rep["progress"] == round((6600 + 2400) / 14600 * 100, 1)
+
+    # Later: one more DO for the same PO, PO picked from history -> earlier DOs are counted too
+    po_check = r.json()["check_id"]
+    r2 = client.post("/api/delivery-check", files=[("do_files", ("DO-003.pdf", b"%PDF"))],
+                     data={"po_check_id": str(po_check), "include_history": "true"})
+    rep2 = r2.json()["report"]
+    sw = rep2["items"][1]
+    assert {d["do_no"] for d in sw["deliveries"]} == {"DO-001", "DO-002", "DO-003"}
+    assert sw["delivered"] == 3600 and sw["state"] == "over"      # 3 x 1200 > 3000
+    assert rep2["overall"] == "fail"
+    assert len(rep2["previous_dos"]) == 2
+
+
+# ---------------------------------------------------------------- delivery check: invoice vs deli note, then PO
+
+def test_delivery_check_invoice_and_deli_note_must_agree_before_deducting():
+    client = TestClient(app)
+    for h in client.get("/api/history?kind=delivery").json():  # start this PO from zero deliveries
+        client.delete(f"/api/history/{h['id']}")
+    po_id = client.post("/api/check", files={"po_file": ("po.xlsx", _xlsx_bytes()),
+                                             "invoice_files": ("x.pdf", b"%PDF-x")}).json()["check_id"]
+    # Delivery 1: invoice and deli note agree -> deducted (BBQ 60 ctn = 3,600 pcs, seaweed 1,200 pcs)
+    r = client.post("/api/delivery-check", data={"po_check_id": str(po_id), "include_history": "true"},
+                    files=[("invoice_files", ("Invoice for DO-101.pdf", b"%PDF-i1")),
+                           ("do_files", ("DO-101.pdf", b"%PDF-d1"))])
+    assert r.status_code == 200, r.text
+    rep = r.json()["report"]
+    assert rep["invoice_check"] and rep["reconcile_summary"] == {"items": 2, "match": 2, "differ": 0}
+    assert all(x["counted"] and x["desc_state"] == "same" for x in rep["reconcile"])
+    bbq, seaweed, corn = rep["items"]
+    assert bbq["delivered"] == 3600 and seaweed["delivered"] == 1200 and corn["state"] == "open"
+    first_progress = rep["progress"]
+
+    # Delivery 2: invoice says 1,000 pcs seaweed, deli note 1,200 -> seaweed NOT deducted, BBQ is
+    r = client.post("/api/delivery-check", data={"po_check_id": str(po_id), "include_history": "true"},
+                    files=[("invoice_files", ("Invoice for DO-202 short.pdf", b"%PDF-i2")),
+                           ("do_files", ("DO-202.pdf", b"%PDF-d2"))])
+    rep2 = r.json()["report"]
+    sw = next(x for x in rep2["reconcile"] if x["po_index"] == 1)
+    assert sw["state"] == "mismatch" and sw["status"] == "fail" and not sw["counted"]
+    assert sw["invoice_qty"] == 1000 and sw["deli_qty"] == 1200
+    bbq2, sw2, _ = rep2["items"]
+    assert bbq2["delivered"] == 6600 and bbq2["state"] == "complete"      # 60 + 50 ctn: previous + this delivery
+    assert sw2["delivered"] == 1200                                       # only delivery 1 counted
+    assert rep2["headline"] == "Invoice and deli note do not agree" and rep2["overall"] == "fail"
+    assert rep2["progress"] > first_progress
+
+    # The PO balance is available before the next delivery
+    st = client.get(f"/api/po-status/{po_id}").json()
+    assert st["deliveries"] == 2 and st["progress"] == rep2["progress"]
+
+
+def test_delivery_check_deli_note_without_invoice_line_is_not_deducted():
+    from app.delivery import build_report
+    from app.schemas import Invoice
+    po = asyncio.run(mock_ai.extract_po(""))
+    do = asyncio.run(mock_ai.extract_delivery_order("DO-101.pdf", b""))
+    inv = asyncio.run(mock_ai.extract_invoice("inv DO-101.pdf", b""))
+    inv.lines = inv.lines[:1]                                              # seaweed missing on the invoice
+    do_m = asyncio.run(mock_ai.match_lines(po, do))
+    inv_m = asyncio.run(mock_ai.match_lines(po, Invoice(lines=inv.lines)))
+    rep = build_report(po, [do], [do_m], [], invoices=[inv], inv_matches=inv_m)
+    sw = next(x for x in rep["reconcile"] if x["po_index"] == 1)
+    assert sw["state"] == "no_invoice" and not sw["counted"]
+    assert rep["items"][1]["delivered"] == 0 and rep["items"][0]["delivered"] == 3600
+
+
+# ---------------------------------------------------------------- several invoices in one check
+
+def test_multiple_invoice_files_pages_and_totals():
+    client = TestClient(app)
+    files = [("po_file", ("po.xlsx", _xlsx_bytes())),
+             ("invoice_files", ("inv.pdf", b"%PDF-a")),
+             ("invoice_files", ("inv-page2.pdf", b"%PDF-b")),      # no invoice no. -> page 2 of inv.pdf
+             ("invoice_files", ("inv-second.pdf", b"%PDF-c")),     # another invoice: remaining 10 ctn seaweed
+             ("invoice_files", ("copy-of-inv.pdf", b"%PDF-a"))]    # the very same file again
+    r = client.post("/api/check", files=files)
+    assert r.status_code == 200, r.text
+    data = r.json()
+    rep = data["report"]
+    assert [i["invoice_no"] for i in data["invoices"]] == ["INV-2611-0457", "INV-2611-0458"]
+    assert data["invoices"][0]["source_files"] == ["inv.pdf", "inv-page2.pdf"]
+    assert rep["invoice_count"] == 2 and len(rep["lines"]) == 4
+    seaweed = [l for l in rep["lines"] if l["po_index"] == 1]
+    assert len(seaweed) == 2
+    for l in seaweed:  # 40 ctn + 10 ctn = 50 ctn = PO
+        q = next(c for c in l["checks"] if c["check"] == "Quantity")
+        assert q["status"] == "pass" and "= 50 CTN" in q["detail"]
+    assert rep["not_delivered"] == []                       # corn came on page 2
+    checks = {(c.get("group"), c["check"]): c for c in rep["header_checks"]}
+    assert checks[("INV-2611-0457", "Pages")]["status"] == "info"
+    assert checks[(None, "Duplicate file")]["status"] == "warn"
+    assert len(rep["packing_list_draft"]["lines"]) == 4
+    hist = client.get(f"/api/history/{data['check_id']}").json()
+    assert len(hist["docs"]) == 2 and hist["summary"]["invoice_no"] == "INV-2611-0457, INV-2611-0458"
+
+
+def test_over_delivery_across_two_invoices():
+    from app.validation import group_invoices
+    po, inv1 = _sample()
+    inv2 = asyncio.run(mock_ai.extract_invoice("second.pdf", b""))
+    inv2.lines[0].qty = 20                                   # 40 + 20 = 60 ctn > 50 ctn ordered
+    inv2.lines[0].amount = 20 * 72000
+    invoices, _ = group_invoices([("a.pdf", inv1), ("b.pdf", inv2)])
+    combined = [l for i in invoices for l in i.lines]
+    from app.schemas import Invoice
+    rep = validate(po, invoices, asyncio.run(mock_ai.match_lines(po, Invoice(lines=combined))))
+    sw = [l for l in rep["lines"] if l["po_index"] == 1]
+    assert all(next(c for c in l["checks"] if c["check"] == "Quantity")["status"] == "fail" for l in sw)
+    assert rep["overall"] == "fail"
+
+
+def test_same_invoice_uploaded_twice_counts_once():
+    from app.validation import group_invoices
+    _, a = _sample()
+    _, b = _sample()
+    invoices, notices = group_invoices([("scan.pdf", a), ("photo.jpg", b)])
+    assert len(invoices) == 1 and len(invoices[0].lines) == 2
+    assert notices[0]["check"] == "Duplicate copy" and notices[0]["status"] == "warn"
+
+
+# ---------------------------------------------------------------- master data
+
+def _master_xlsx(rows):
+    """Same layout as the team's 'Master Data for Local Supplier.xlsx': a note row, then the header row."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append([None, None, None, None, None, None, None, None, "to check cold chain of MVE"])
+    ws.append(["No", "Author", "Principal", "Brand", "SAP Code ", "SAP Description ", "Supplier Product Code",
+               "Supplier Product Description ", "PcsPerCtn", "Cold Chain (Storage Temperature)", "UOM (Ctn /Pcs) in PO",
+               "UOM (Ctn /Pcs) in Deli Note/Invoice", "Deli Note Type", "Invoice Type", "Remarks"])
+    for r in rows:
+        ws.append(r[:8] + [PACKS.get(r[4], "")] + r[8:])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+HONESTY_ROWS = [
+    [1, "A", "Honesty", "Moshi", 4001111002, "Moshi Potato Chips BBQ Original 65g (1x60pcs)", "-",
+     "Moshi BBQ Original Chips 65g", "Aircon", "Ctn", "Ctn", "Computerized", "Computerized", "Standard Format"],
+    [2, "A", "Honesty", "Moshi", 4001111003, "Moshi Potato Chips Seaweed 65g (1x60pcs)", "-",
+     "Moshi Seaweed Chips 65g", "Aircon", "Ctn", "Ctn", "Computerized", "Computerized", "Standard Format"],
+    [3, "A", "Other Co", "Other", "131205440050", "MASTER KING MALA HOT POT SAUCE 1KG", "-",
+     "Malar Hot Pot Paste မာလာ‌‌ဟော့ပေါ့ (1kg)", "Dry", "Ctn", "Pcs", "Computerized", "Handwritten", "Manual"],
+]
+PACKS = {4001111002: 60, 4001111003: 60}  # PcsPerCtn column; blank for the third row
+
+
+def test_master_parse_team_layout():
+    from app.master_data import norm, parse_master, similarity
+    rows, cols = parse_master("master.xlsx", _master_xlsx(HONESTY_ROWS))
+    assert len(rows) == 3 and "SAP Description" in cols and "Supplier Product Description" in cols
+    assert rows[0]["sap_code"] == "4001111002" and rows[0]["supplier_code"] == "" and rows[0]["supplier"] == "Honesty"
+    assert rows[2]["invoice_uom"] == "Pcs" and rows[0]["storage_temperature"] == "Aircon"
+    assert rows[0]["pcs_per_ctn"] == "60" and rows[2]["pcs_per_ctn"] == "" and "PcsPerCtn" in cols
+    # Myanmar text with zero-width joiners and an AI translation in [brackets] still matches
+    assert similarity("Malar Hot Pot Paste မာလာဟော့ပေါ့ (1 kg) [Mala hot pot paste]", rows[2]["supplier_description"]) == 1.0
+    assert norm("Tom Yum Paste (5kg)") == "tom yum paste 5 kg"
+    assert similarity("Omi Yam Chips BBQ 35g", "Omi Yam Chips BBQ 70g") < 0.8   # different size
+
+
+def test_master_upload_is_shared_and_used_by_checks():
+    from app import db
+    client = TestClient(app)
+    try:
+        r = client.post("/api/master", files={"file": ("Master Data.xlsx", _master_xlsx(HONESTY_ROWS))})
+        assert r.status_code == 200, r.text
+        assert client.get("/api/status").json()["master"]["row_count"] == 3   # every user sees the same copy
+        assert len(client.get("/api/master").json()["items"]) == 3
+
+        r = client.post("/api/check", files={"po_file": ("po.xlsx", _xlsx_bytes()), "invoice_files": ("inv.pdf", b"%PDF")})
+        rep = r.json()["report"]
+        desc = next(c for c in rep["lines"][0]["checks"] if c["check"] == "Description")
+        assert desc["status"] == "pass" and "Master data" in desc["detail"] and "4001111002" in desc["detail"]
+        md = next(c for c in rep["header_checks"] if c["check"] == "Master data")
+        assert md["detail"].startswith("2 of 3 PO items found")              # corn snack is not in master data
+        assert rep["packing_list_draft"]["header"]["storage_temperature"] == "Aircon"
+
+        bad = client.post("/api/master", files={"file": ("x.xlsx", _xlsx_bytes())})
+        assert bad.status_code == 400 and "SAP Description" in bad.json()["detail"]
+    finally:
+        db.replace_master([], "", [])
+    assert client.get("/api/status").json()["master"] is None
+
+
+def test_master_data_corrects_ai_match_and_flags_mismatch():
+    from app.master_data import Master, MasterContext, parse_master
+    from app.schemas import Invoice, InvoiceLine
+    rows, _ = parse_master("m.xlsx", _master_xlsx(HONESTY_ROWS))
+    po = asyncio.run(mock_ai.extract_po(""))
+    ctx = MasterContext(Master(rows), po)
+    doc = Invoice(lines=[InvoiceLine(description="Moshi Seaweed Chips 65g", qty=1, uom="CTN")])
+    wrong = [LineMatch(invoice_index=0, po_index=0, description_status="similar", reason="AI guess")]
+    fixed = ctx.refine(wrong, doc)
+    assert fixed[0].po_index == 1 and "Master data" in fixed[0].reason      # master data wins over the AI
+    assert ctx.check_line(0, "Moshi Seaweed Chips 65g")["status"] == "fail"
+    assert ctx.check_line(1, "Moshi Seaweed Chips 65g")["status"] == "pass"
+
+
+def test_master_invoice_unit_used_when_unit_not_printed():
+    from app.master_data import Master, MasterContext
+    from app.schemas import Invoice, POLine, PurchaseOrder
+    po = PurchaseOrder(po_no="P1", lines=[POLine(sap_code="9001", description="Item", qty=6600, uom="PCS",
+                                                 qty_pcs=6600, price_pcs=680, price_ctn=1000)])
+    ctx = MasterContext(Master([{"supplier": "S", "sap_code": "9001", "sap_description": "Item",
+                                 "supplier_description": "Item", "invoice_uom": "Pcs"}]), po)
+    inv = Invoice(po_reference="P1", lines=[InvoiceLine(description="Item", qty=6600, uom=None, unit_price=690)])
+    rep = validate(po, inv, [LineMatch(invoice_index=0, po_index=0, description_status="same", reason="ok")], ctx)
+    checks = {c["check"]: c for c in rep["lines"][0]["checks"]}
+    assert checks["Unit price"]["status"] == "fail"                         # price still has to match exactly
+    assert checks["Unit"]["status"] == "info" and rep["lines"][0]["compare"]["basis"] == "PCS"
+    assert checks["Quantity"]["status"] == "pass"
+
+
+# ---------------------------------------------------------------- PcsPerCtn: invoice in PCS, PO in CTN
+
+def _ctn_po_pcs_invoice(inv_line, pcs_per_ctn=30, packing_size=None):
+    from app.master_data import Master, MasterContext
+    from app.schemas import Invoice, POLine, PurchaseOrder
+    po = PurchaseOrder(po_no="P1", lines=[POLine(sap_code="7001", description="Tamarind Flake 180G", qty=6.3, uom="CTN",
+                                                 unit_price=36000, packing_size=packing_size)])
+    ctx = MasterContext(Master([{"supplier": "S", "sap_code": "7001", "sap_description": "Tamarind Flake 180G",
+                                 "supplier_description": "Tamarind Flake 180G", "pcs_per_ctn": str(pcs_per_ctn),
+                                 "invoice_uom": "Pcs"}]), po)
+    inv = Invoice(po_reference="P1", lines=[inv_line])
+    rep = validate(po, inv, [LineMatch(invoice_index=0, po_index=0, description_status="same", reason="ok")], ctx)
+    line = rep["lines"][0]
+    return rep, line, {c["check"]: c for c in line["checks"]}
+
+
+def test_invoice_in_pcs_uses_master_pcsperctn_for_po_pcs_price_and_amount():
+    # PO 6.3 CTN at 36,000/CTN; invoice 189 PCS at 1,200/PCS; PcsPerCtn 30 -> PO = 189 PCS, 1,200/PCS
+    rep, line, checks = _ctn_po_pcs_invoice(InvoiceLine(description="Tamarind Flake 180G", qty=189, uom="PCS",
+                                                         unit_price=1200, amount=226800))
+    c = line["compare"]
+    assert checks["Unit price"]["status"] == "pass" and "30 pcs/ctn" in checks["Unit price"]["detail"]
+    assert c["basis"] == "PCS" and c["pack"] == 30 and c["pack_source"] == "PcsPerCtn in master data"
+    assert checks["Quantity"]["status"] == "pass" and "189 PCS matches PO" in checks["Quantity"]["detail"]
+    po_v, inv_v = c["po_view"], c["inv_view"]
+    assert po_v["ctn"] == 6.3 and po_v["pcs"] == 189 and po_v["price_pcs"] == 1200 and po_v["amount"] == 226800
+    assert {"pcs", "price_pcs", "amount"} <= set(po_v["calc"])
+    assert inv_v["ctn"] == 6.3 and inv_v["split"] == [6, 9] and inv_v["price_ctn"] == 36000
+    d = rep["packing_list_draft"]["lines"][0]
+    assert d["qty_ctn"] == 6 and d["qty_pcs"] == 9 and d["pcs_per_ctn"] == 30   # 6.3 ctn = 6 ctn + 9 pcs
+
+
+def test_invoice_pcs_price_that_does_not_convert_still_fails():
+    _, _, checks = _ctn_po_pcs_invoice(InvoiceLine(description="x", qty=189, uom="PCS", unit_price=1300))
+    assert checks["Unit price"]["status"] == "fail" and "30 pcs/ctn" in checks["Unit price"]["detail"]
+
+
+def test_cartons_plus_loose_pieces_on_one_line():
+    # "2 ctns and 20 pcs" at 30 pcs/ctn = 80 pcs
+    rep, line, checks = _ctn_po_pcs_invoice(InvoiceLine(description="x", qty_ctn=2, qty_pcs=20, unit_price=1200))
+    assert checks["Quantity units"]["status"] == "info"
+    assert line["compare"]["inv_qty"] == 80
+    d = rep["packing_list_draft"]["lines"][0]
+    assert d["qty_ctn"] == 2 and d["qty_pcs"] == 20
+
+
+def test_master_pcsperctn_wins_over_packing_size_with_a_note():
+    _, line, checks = _ctn_po_pcs_invoice(InvoiceLine(description="x", qty=189, uom="PCS", unit_price=1200),
+                                          pcs_per_ctn=30, packing_size="24X1KG")
+    assert line["compare"]["pack"] == 30 and checks["PcsPerCtn"]["status"] == "info"
+    assert "24X1KG means 24" in checks["PcsPerCtn"]["detail"]
+
+
+def test_packing_qty_split():
+    from app.validation import packing_qty
+    assert packing_qty({"ctn": 6.3, "pcs": 189}, 30) == (6, 9)
+    assert packing_qty({"ctn": 6.3}, 30) == (6, 9)
+    assert packing_qty({"ctn": 110, "pcs": 6600}, 60) == (110, None)
+    assert packing_qty({"pcs": 75}, None) == (None, 75)
+    assert packing_qty({"ctn": 2.5}, None) == (2.5, None)

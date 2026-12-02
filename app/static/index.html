@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local Order Verification</title>
+<script>
+  // Apply the saved theme before first paint (no flash). Modes: light | dark | system
+  (function () {
+    var mode = "system";
+    try { mode = localStorage.getItem("lo-theme") || "system"; } catch (e) {}
+    var light = mode === "light" || (mode === "system" && window.matchMedia("(prefers-color-scheme: light)").matches);
+    document.documentElement.setAttribute("data-theme", light ? "light" : "dark");
+    document.documentElement.setAttribute("data-theme-mode", mode);
+  })();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/app.css?v=11">
+</head>
+<body>
+<div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+<div class="gridlines" aria-hidden="true"></div>
+<canvas id="fx" aria-hidden="true"></canvas>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo"><span></span></div>
+    <div><h1>Local Order <em>Verification</em></h1><p>PO · Invoice · Delivery · Packing list</p></div>
+  </div>
+  <nav class="tabs" id="tabs" aria-label="Sections">
+    <button data-view="invoice" class="active">Invoice Check</button>
+    <button data-view="delivery">Delivery Check</button>
+    <button data-view="history">History <b id="hist-count"></b></button>
+    <button data-view="master">Master Data <b id="md-count"></b></button>
+    <span class="ink"></span>
+  </nav>
+  <div class="theme-switch" id="theme-switch" role="radiogroup" aria-label="Colour theme">
+    <button data-mode="light" role="radio" title="Light mode" aria-label="Light mode">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
+    </button>
+    <button data-mode="system" role="radio" title="Auto (follow Windows setting)" aria-label="Automatic theme">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M12 4v12" stroke-width="1.5"/><path d="M12 4h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7z" fill="currentColor" stroke="none" opacity=".45"/></svg>
+    </button>
+    <button data-mode="dark" role="radio" title="Dark mode" aria-label="Dark mode">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+    </button>
+    <span class="t-ink"></span>
+  </div>
+  <div class="ai-chip" id="ai-chip"><span class="pulse"></span><span id="ai-text">Connecting…</span></div>
+</header>
+
+<main>
+  <!-- API key setup -->
+  <section class="glass card setup hidden" id="setup">
+    <div class="drop-ico pink" style="margin:0;animation:none">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg>
+    </div>
+    <div class="grow">
+      <h3>Connect Claude</h3>
+      <p class="muted">Paste your Anthropic API key. It is saved only in the <code>.env</code> file on this PC.</p>
+    </div>
+    <input id="api-key" type="password" placeholder="sk-ant-..." autocomplete="off" style="max-width:340px">
+    <button class="btn-primary" id="btn-key">Save key</button>
+  </section>
+
+  <!-- ===================== INVOICE CHECK ===================== -->
+  <section class="view active" id="view-invoice">
+    <div class="review-bar hidden" id="inv-review"></div>
+    <div class="hero-title upload-only">
+      <h2>Invoice <span class="grad">×</span> Purchase Order</h2>
+      <p>Drop the PO Excel and one or more supplier invoices. AI reads them, checks every product against the master data, every price and quantity, compares prices with the last check, then builds the warehouse packing list.</p>
+    </div>
+    <div class="glass card upload-only reveal">
+      <div class="drops two">
+        <div class="drop" id="drop-po" tabindex="0" role="button" aria-label="Upload purchase order Excel">
+          <input type="file" accept=".xlsx,.xlsm,.csv" hidden>
+          <div class="drop-ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M4 9h16M4 15h16M10 3v18"/></svg></div>
+          <strong>Purchase Order</strong><small>Excel .xlsx / .csv · click or drop</small>
+          <div class="file-chip"></div>
+        </div>
+        <div class="drop" id="drop-inv" tabindex="0" role="button" aria-label="Upload supplier invoices">
+          <input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden multiple>
+          <div class="drop-ico pink"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 13h7M9 17h5"/></svg></div>
+          <strong>Supplier Invoices <span id="inv-count" class="muted"></span></strong><small>One or many PDFs / photos · pages of one invoice are joined</small>
+          <div class="chips" id="inv-chips"></div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn-primary" id="btn-check" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l1.9 4.6L18.5 9l-4.6 1.9L12 15.5l-1.9-4.6L5.5 9l4.6-1.4z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+          Check with AI
+        </button>
+        <span class="hint">Every check is saved to History automatically.</span>
+        <span class="grow"></span>
+        <button class="md-chip" id="md-chip" type="button" title="Open master data"></button>
+      </div>
+    </div>
+
+    <div id="inv-results"></div>
+
+    <section class="glass card hidden" id="pl">
+      <h3 class="sec">
+        <span class="doc-ico do"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/></svg></span>
+        Packing list (to WH) <small id="pl-saved"></small>
+      </h3>
+      <div class="pl-head">
+        <label class="field">Supplier name<input id="h-supplier"></label>
+        <label class="field">PO No.<input id="h-po"></label>
+        <label class="field">SAP PO No.<input id="h-sappo"></label>
+        <label class="field">Remark<input id="h-remark" list="remark-opts" placeholder="e.g. 1st Time Delivery"></label>
+        <label class="field">Deli date<input id="h-deli" type="date"></label>
+        <label class="field">Storage temperature
+          <select id="h-temp"><option>Dry</option><option>Aircon</option><option>Chilled</option><option>Frozen</option><option>Ambient</option></select>
+        </label>
+      </div>
+      <datalist id="remark-opts">
+        <option>1st Time Delivery</option><option>2nd Time Delivery</option><option>3rd Time Delivery</option><option>Final Delivery</option><option>Full Delivery</option>
+      </datalist>
+      <div class="tbl-wrap">
+        <table class="tbl pl">
+          <thead><tr>
+            <th style="width:120px">SAP code</th><th>Descriptions</th><th style="width:90px">Packing size</th>
+            <th style="width:140px">MFG date</th><th style="width:140px">EXP date</th>
+            <th class="num" style="width:95px">Qty (ctn)</th><th class="num" style="width:105px" title="Only the loose pieces of a part carton">Qty (pcs)<br><small class="th-note">loose pcs</small></th>
+            <th style="width:130px">Remarks</th><th style="width:44px"></th>
+          </tr></thead>
+          <tbody id="pl-rows"></tbody>
+          <tfoot><tr>
+            <td colspan="5">Grand total</td>
+            <td class="num" id="tot-ctn">0</td><td class="num" id="tot-pcs">0</td><td colspan="2"></td>
+          </tr></tfoot>
+        </table>
+      </div>
+      <div class="actions">
+        <button class="btn-ghost" id="btn-add">+ Add row</button>
+        <label class="override hidden" id="override-wrap"><input type="checkbox" id="override"> Validation has failures. I have reviewed them and want to generate anyway.</label>
+        <span class="grow"></span>
+        <button class="btn-primary" id="btn-gen">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+          Generate packing list Excel
+        </button>
+      </div>
+    </section>
+  </section>
+
+  <!-- ===================== DELIVERY CHECK ===================== -->
+  <section class="view" id="view-delivery">
+    <div class="review-bar hidden" id="del-review"></div>
+    <div class="hero-title upload-only">
+      <h2>Delivery <span class="grad">check</span></h2>
+      <p>First the supplier invoice and the deli note must agree on every item. Then the agreed quantities are deducted from the purchase order, so the progress grows with every delivery until the PO reaches 100%.</p>
+    </div>
+    <ol class="flow upload-only reveal" aria-label="How the delivery check works">
+      <li style="--i:0"><b>1</b><span><strong>Invoice <i>⇄</i> Deli note</strong><small>description &amp; quantity must agree</small></span></li>
+      <li style="--i:1"><b>2</b><span><strong>Deduct from PO</strong><small>only the agreed quantities</small></span></li>
+      <li style="--i:2"><b>3</b><span><strong>Next delivery</strong><small>until the PO reaches 100%</small></span></li>
+    </ol>
+    <div class="glass card upload-only reveal">
+      <div class="seg" id="po-mode">
+        <button data-mode="upload" class="active">Upload PO Excel</button>
+        <button data-mode="history">Use PO from history</button>
+        <span class="seg-ink"></span>
+      </div>
+      <div class="drops three">
+        <div id="po-upload-wrap">
+          <div class="drop" id="drop-dpo" tabindex="0" role="button" aria-label="Upload purchase order Excel">
+            <input type="file" accept=".xlsx,.xlsm,.csv" hidden>
+            <div class="drop-ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M4 9h16M4 15h16M10 3v18"/></svg></div>
+            <strong>Purchase Order</strong><small>Excel .xlsx / .csv</small>
+            <div class="file-chip"></div>
+          </div>
+        </div>
+        <div id="po-history-wrap" class="hidden">
+          <div class="drop" style="cursor:default">
+            <div class="drop-ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 3"/></svg></div>
+            <strong>PO saved in history</strong><small style="margin-bottom:12px">No need to upload it again</small>
+            <select id="po-select" style="max-width:100%"></select>
+            <div class="po-status" id="po-status"></div>
+          </div>
+        </div>
+        <div class="drop" id="drop-dinv" tabindex="0" role="button" aria-label="Upload supplier invoices">
+          <input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden multiple>
+          <div class="drop-ico pink"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 13h7M9 17h5"/></svg></div>
+          <strong>Supplier Invoice <span id="dinv-count" class="muted"></span></strong><small>PDF / photo of this delivery's invoice</small>
+          <div class="chips" id="dinv-chips"></div>
+        </div>
+        <div class="drop" id="drop-do" tabindex="0" role="button" aria-label="Upload deli notes">
+          <input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden multiple>
+          <div class="drop-ico green"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 6h11v10H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="18" r="1.8"/><circle cx="17" cy="18" r="1.8"/></svg></div>
+          <strong>Deli Note <span id="do-count" class="muted"></span></strong><small>PDF / photo of the delivery order</small>
+          <div class="chips" id="do-chips"></div>
+        </div>
+      </div>
+      <label class="toggle"><input type="checkbox" id="inc-hist" checked><span class="sw"></span>Add deliveries already saved in history for this PO</label>
+      <div class="actions">
+        <button class="btn-primary" id="btn-track" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+          Check delivery with AI
+        </button>
+        <span class="hint">Every delivery check is saved to History automatically.</span>
+      </div>
+    </div>
+    <div id="del-results"></div>
+  </section>
+
+  <!-- ===================== HISTORY ===================== -->
+  <section class="view" id="view-history">
+    <div class="hero-title">
+      <h2>Check <span class="grad">history</span></h2>
+      <p>Every invoice check and delivery check, saved automatically. Open one to review it, re-download its packing list, or compare later checks against it.</p>
+    </div>
+    <div class="glass card toolbar reveal">
+      <div class="search">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+        <input id="hist-q" placeholder="Search PO no., supplier, invoice / DO no., file name…">
+      </div>
+      <div class="filter-chips" id="hist-filter">
+        <button class="fchip active" data-kind="">All</button>
+        <button class="fchip" data-kind="invoice">Invoice checks</button>
+        <button class="fchip" data-kind="delivery">Delivery checks</button>
+      </div>
+      <span class="hint" id="hist-total"></span>
+    </div>
+    <div class="hgrid" id="hgrid"></div>
+  </section>
+
+  <!-- ===================== MASTER DATA ===================== -->
+  <section class="view" id="view-master">
+    <div class="hero-title">
+      <h2>Product <span class="grad">master data</span></h2>
+      <p>Upload it once. It is saved on this server and shared with every user, so nobody needs to upload it again. PO descriptions are checked against the <b>SAP Description</b> and invoice descriptions against the <b>Supplier Product Description</b>.</p>
+    </div>
+    <div class="md-top">
+      <div class="glass card md-status reveal" id="md-status"></div>
+      <div class="glass card reveal" style="--d:1">
+        <div class="drop" id="drop-master" tabindex="0" role="button" aria-label="Upload master data Excel">
+          <input type="file" accept=".xlsx,.xlsm,.csv" hidden>
+          <div class="drop-ico amber"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg></div>
+          <strong id="md-drop-title">Upload master data</strong><small>Excel .xlsx / .csv with SAP Code, SAP Description and Supplier Product Description columns</small>
+          <div class="file-chip"></div>
+        </div>
+      </div>
+    </div>
+    <div class="glass card reveal hidden" id="md-table-card" style="--d:2">
+      <div class="md-toolbar">
+        <h3 class="sec" style="margin:0">Items <small id="md-shown"></small></h3>
+        <span class="grow"></span>
+        <div class="search">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+          <input id="md-q" placeholder="Search SAP code, description, supplier, brand…">
+        </div>
+      </div>
+      <div class="tbl-wrap">
+        <table class="tbl md">
+          <thead><tr><th>SAP code</th><th>SAP description</th><th>Supplier product description</th><th class="num">Pcs/Ctn</th><th>Supplier / brand</th><th>Storage</th><th>UOM PO → Inv</th></tr></thead>
+          <tbody id="md-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- AI processing overlay -->
+<div class="scan hidden" id="scan" role="status" aria-live="polite">
+  <div class="scan-card glass">
+    <div class="scan-visual">
+      <div class="paper"><i style="--n:0"></i><i style="--n:1"></i><i style="--n:2"></i><i style="--n:3"></i><i style="--n:4"></i><i style="--n:5"></i><i style="--n:6"></i><i style="--n:7"></i></div>
+      <div class="beam"></div>
+      <div class="orbit"><b></b><b></b><b></b></div>
+    </div>
+    <h3 id="scan-title">AI is reading your documents</h3>
+    <ol class="scan-steps" id="scan-steps"></ol>
+    <div class="scan-time" id="scan-time">0.0s</div>
+  </div>
+</div>
+<div class="toasts" id="toasts"></div>
+<script src="/static/app.js?v=11"></script>
+</body>
+</html>
