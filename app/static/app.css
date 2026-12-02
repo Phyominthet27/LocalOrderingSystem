@@ -239,6 +239,7 @@ h3.sec small { color: var(--dim); font-weight: 500; font-size: 12px; }
 .user-chip .avatar { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; flex-shrink: 0; background: var(--grad); background-size: 200% 200%; color: #fff; font-size: 10px; font-weight: 800; letter-spacing: .02em; }
 .user-chip .user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-chip .signout { width: 28px; height: 28px; border-radius: 50%; flex-shrink: 0; }
+body.lacks-history-delete [data-del], body.lacks-masterdata-upload #drop-master { display: none !important; }
 main.signin-msg { max-width: none; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
 .signin-msg .card { width: 100%; max-width: 440px; margin: 0; padding: 30px 28px; }
 .signin-msg .brand { margin-bottom: 26px; }

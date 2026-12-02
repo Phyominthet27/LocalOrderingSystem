@@ -13,8 +13,10 @@ so its server does the same standard flow ("authorization code + PKCE") itself:
                      disabled loses access then. Idle for SESSION_HOURS = sign in again.
   4. /auth/logout    ends the session here and the portal sign-in (all company systems), like PAF.
 
-Who may use the app is managed in the portal (Systems -> Local Order Verification): the portal lets in only
-users who hold at least one role in this system.
+Who may use the app is managed in the portal (Applications & Roles -> Local Order Verification): the portal lets
+in only users who hold at least one role in this system, and the app checks the PERMISSIONS those roles grant
+before each action (main.py: need(...)). Users are identified by the token's "sub", never by email (some staff
+have none). This is "pattern B: server-side sign-in" of the UAM integration guide, as a confidential client.
 
 Not set up (PORTAL_URL empty, e.g. on your own PC): no sign-in, and the app answers only on the PC it runs on.
 """
@@ -37,7 +39,8 @@ from . import config, db
 
 COOKIE = "localorder_session"      # several apps share the server's address, so the name is this app's own
 STATE_COOKIE = "localorder_signin"
-SCOPE = "openid profile email"
+SCOPE = "openid profile email roles"   # as the UAM integration guide asks for a server-side app (pattern B)
+LEEWAY_SECONDS = 60                    # clock difference allowed between the portal and this server
 OPEN_PATHS = {"/auth/login", "/auth/callback", "/auth/logout", "/healthz", "/favicon.ico"}
 OPEN_PREFIXES = ("/static/",)
 PENDING_SECONDS = 600              # a sign-in started at the portal must come back within 10 minutes
@@ -153,7 +156,8 @@ async def _verify(token: str, nonce: Optional[str] = None) -> dict:
     """Signed by the portal (RS256 only), issued by our portal for this app, not expired."""
     def decode(key: str) -> dict:
         return jwt.decode(token, key, algorithms=["RS256"], issuer=config.PORTAL_ISSUER,
-                          audience=config.PORTAL_CLIENT_ID, options={"require": ["exp", "iss", "aud", "sub"]})
+                          audience=config.PORTAL_CLIENT_ID, leeway=LEEWAY_SECONDS,
+                          options={"require": ["exp", "iss", "aud", "sub"]})
     try:
         claims = decode(await _public_key())
     except jwt.InvalidSignatureError:
@@ -284,7 +288,7 @@ def message_page(title: str, message: str, status: int = 400, retry: bool = True
 var l=m==="light"||(m==="system"&&matchMedia("(prefers-color-scheme: light)").matches);
 document.documentElement.setAttribute("data-theme",l?"light":"dark")}})();</script>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=12"></head><body>
+<link rel="stylesheet" href="/static/app.css?v=13"></head><body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div><div class="gridlines" aria-hidden="true"></div>
 <main class="signin-msg"><section class="glass card">
 <div class="brand"><div class="logo"><span></span></div><div><h1>Local Order <em>Verification</em></h1>

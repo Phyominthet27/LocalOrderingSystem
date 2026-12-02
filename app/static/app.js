@@ -269,6 +269,7 @@ async function loadStatus() {
         "<code>ANTHROPIC_API_KEY</code> to the server's <code>.env</code> file and restart the app.";
     }
     setUser(s.user);
+    applyPermissions(s.permissions || []);
     const chip = $("#ai-chip");
     chip.className = "ai-chip " + (s.mock ? "demo" : s.api_key_set ? "on" : "off");
     $("#ai-text").textContent = s.mock ? "Demo mode" : s.api_key_set ? "AI online" : "AI not connected";
@@ -296,6 +297,11 @@ function setUser(user) {
   $("#user-name").textContent = name;
   $("#user-initials").textContent = name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
   $("#user-chip").title = [name, user.email, user.roles?.length ? `Role: ${user.roles.join(", ")}` : ""].filter(Boolean).join("\n");
+}
+// Hide buttons the user's Access Portal roles don't allow (only a convenience: the server checks every action)
+function applyPermissions(perms) {
+  ["checks.run", "history.view", "history.delete", "masterdata.view", "masterdata.upload"].forEach((p) =>
+    document.body.classList.toggle(`lacks-${p.replace(".", "-")}`, !perms.includes(p)));
 }
 $("#btn-signout").addEventListener("click", () => {
   // a POST, so another website can't sign people out with a link

@@ -12,7 +12,7 @@ from typing import List, Optional
 
 from urllib.parse import urlencode
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -60,6 +60,32 @@ async def require_sign_in(request: Request, call_next):
         return JSONResponse({"detail": "Your sign-in has ended. Please sign in again.", "sign_in": True},
                             status_code=401)
     return RedirectResponse("/auth/login?" + urlencode({"next": path}), status_code=303)
+
+
+# Permissions checked before each action. The names are a contract with the Access Portal: the UAM admin creates
+# exactly these for Local Order Verification and gives them to roles (README: "Roles and permissions").
+CHECKS_RUN = "checks.run"                # invoice + delivery checks, packing lists
+HISTORY_VIEW = "history.view"            # History tab, saved checks, PO delivery progress
+HISTORY_DELETE = "history.delete"        # delete a saved check
+MASTER_VIEW = "masterdata.view"          # see the master data
+MASTER_UPLOAD = "masterdata.upload"      # replace the master data for everyone
+PERMISSIONS = [CHECKS_RUN, HISTORY_VIEW, HISTORY_DELETE, MASTER_VIEW, MASTER_UPLOAD]
+
+
+def user_permissions(request: Request) -> List[str]:
+    """What this user may do: from the Access Portal token, or everything on a PC without sign-in."""
+    if not sso.enabled():
+        return list(PERMISSIONS)
+    return list((request.state.user or {}).get("permissions") or [])
+
+
+def need(permission: str):
+    """Route guard: 403 unless the signed-in user's portal roles grant this permission."""
+    def check(request: Request):
+        if permission not in user_permissions(request):
+            raise HTTPException(403, f"You don't have permission for this ({permission}). Ask the Access Portal "
+                                     "admin to give you a role that includes it.")
+    return Depends(check)
 
 
 @app.get("/healthz")
@@ -131,7 +157,7 @@ def status(request: Request):
     user = request.state.user
     return {"mock": mock, "api_key_set": mock or bool(os.environ.get("ANTHROPIC_API_KEY", "").startswith("sk-ant-")),
             "model": config.CLAUDE_MODEL, "unusual_price_pct": config.UNUSUAL_PRICE_PCT, "master": db.master_meta(),
-            "sign_in": sso.enabled(), "can_set_key": not sso.enabled(),
+            "sign_in": sso.enabled(), "can_set_key": not sso.enabled(), "permissions": user_permissions(request),
             "user": {k: user[k] for k in ("name", "username", "email", "roles")} if user else None}
 
 
@@ -170,7 +196,7 @@ async def _match_invoices(po: PurchaseOrder, invoices: List[Invoice]):
     return matches, master
 
 
-@app.post("/api/check")
+@app.post("/api/check", dependencies=[need(CHECKS_RUN)])
 async def check(po_file: UploadFile = File(...), invoice_files: Optional[List[UploadFile]] = File(None),
                 invoice_file: Optional[UploadFile] = File(None)):
     """Read the PO + one or more invoice files with Claude, validate, compare prices, save to history."""
@@ -217,7 +243,7 @@ async def check(po_file: UploadFile = File(...), invoice_files: Optional[List[Up
             "invoices": [i.model_dump() for i in invoices], "report": report}
 
 
-@app.post("/api/validate")
+@app.post("/api/validate", dependencies=[need(CHECKS_RUN)])
 async def revalidate(req: ValidateRequest):
     """Re-run matching and checks after the reviewer corrects extracted values (not saved)."""
     invoices = req.invoices or ([req.invoice] if req.invoice else [])
@@ -231,7 +257,7 @@ async def revalidate(req: ValidateRequest):
             "report": validate(req.po, invoices, matches, master)}
 
 
-@app.post("/api/packing-list")
+@app.post("/api/packing-list", dependencies=[need(CHECKS_RUN)])
 def packing_list(req: PackingListRequest):
     if not req.lines:
         raise HTTPException(400, "Packing list has no lines.")
@@ -256,7 +282,7 @@ def _saved_po(check_id: int) -> PurchaseOrder:
     return PurchaseOrder.model_validate(saved["po"])
 
 
-@app.post("/api/delivery-check")
+@app.post("/api/delivery-check", dependencies=[need(CHECKS_RUN)])
 async def delivery_check(
     do_files: List[UploadFile] = File(...),
     invoice_files: Optional[List[UploadFile]] = File(None),
@@ -338,7 +364,7 @@ async def delivery_check(
             "invoices": [i.model_dump() for i in invoices], "report": report}
 
 
-@app.get("/api/po-status/{check_id}")
+@app.get("/api/po-status/{check_id}", dependencies=[need(CHECKS_RUN)])
 def po_status(check_id: int):
     """How much of a saved PO has been delivered so far (shown before the next delivery is checked)."""
     po = _saved_po(check_id)
@@ -353,12 +379,12 @@ def po_status(check_id: int):
 
 # ---------------------------------------------------------------- history
 
-@app.get("/api/history")
+@app.get("/api/history", dependencies=[need(HISTORY_VIEW)])
 def history(q: str = "", kind: str = ""):
     return db.list_checks(q, kind)
 
 
-@app.get("/api/history/{check_id}")
+@app.get("/api/history/{check_id}", dependencies=[need(HISTORY_VIEW)])
 def history_item(check_id: int):
     item = db.get_check(check_id)
     if not item:
@@ -366,14 +392,14 @@ def history_item(check_id: int):
     return item
 
 
-@app.delete("/api/history/{check_id}")
+@app.delete("/api/history/{check_id}", dependencies=[need(HISTORY_DELETE)])
 def history_delete(check_id: int):
     if not db.delete_check(check_id):
         raise HTTPException(404, "History record not found.")
     return {"ok": True}
 
 
-@app.get("/api/pos")
+@app.get("/api/pos", dependencies=[need(CHECKS_RUN)])
 def pos():
     """POs already read in earlier checks - pick one for the delivery check without re-uploading."""
     return db.known_pos()
@@ -381,12 +407,12 @@ def pos():
 
 # ---------------------------------------------------------------- product master data (shared)
 
-@app.get("/api/master")
+@app.get("/api/master", dependencies=[need(MASTER_VIEW)])
 def master_get():
     return {"meta": db.master_meta(), "items": db.master_rows()}
 
 
-@app.post("/api/master")
+@app.post("/api/master", dependencies=[need(MASTER_UPLOAD)])
 async def master_upload(file: UploadFile = File(...)):
     """Replace the shared master data with an uploaded Excel/CSV. Every user of this server then uses it."""
     data = await _read_upload(file)

@@ -29,9 +29,12 @@ CLIENT_ID = os.environ.get("TEST_PORTAL_CLIENT_ID", "local-order")
 TTL = int(os.environ.get("TEST_PORTAL_TTL", "900"))   # 15 minutes, like the real portal
 KEYS = Path(__file__).resolve().parent.parent / "data" / "test-portal"
 
-USERS = {
-    "team": dict(name="Test Order Team", email="orders@test.local", roles=["user"], permissions=[]),
-    "lead": dict(name="Test Team Lead", email="lead@test.local", roles=["admin"], permissions=[]),
+ALL = ["checks.run", "history.view", "history.delete", "masterdata.view", "masterdata.upload"]
+USERS = {   # role "user" = everything, as set up in the real portal
+    "team": dict(name="Test Order Team", email="orders@test.local", roles=["user"], permissions=ALL),
+    "staff": dict(name="Test Staff (no email)", email=None, employee_no="00070001", roles=["user"], permissions=ALL),
+    "viewer": dict(name="Test Viewer (history only)", email="viewer@test.local", roles=["viewer"],
+                   permissions=["history.view", "masterdata.view"]),
     "none": dict(name="Test No Access", email="nobody@test.local", roles=[], permissions=[]),
 }
 
@@ -89,7 +92,8 @@ def authorize_page(request: Request):
     hidden = "".join(f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">' for k, v in q.items())
     buttons = "".join(
         f'<button name="user" value="{key}"><b>{html.escape(u["name"])}</b><br>'
-        f'<small>{html.escape(u["email"])} · {", ".join(u["roles"]) or "no role in Local Order"}</small></button>'
+        f'<small>{html.escape(u["email"] or "no email, Employee No. " + u.get("employee_no", ""))} · '
+        f'{", ".join(u["roles"]) or "no role in Local Order"}</small></button>'
         for key, u in USERS.items())
     return PAGE.format(hidden=hidden, buttons=buttons)
 
@@ -109,7 +113,11 @@ def authorize(user: str = Form(...), redirect_uri: str = Form(...), state: str =
 def _tokens(user: str, nonce: str = ""):
     u, now = USERS[user], int(time.time())
     claims = {"iss": ISSUER, "aud": CLIENT_ID, "sub": user, "preferred_username": user, "name": u["name"],
-              "email": u["email"], "roles": u["roles"], "permissions": u["permissions"], "iat": now, "exp": now + TTL}
+              "roles": u["roles"], "permissions": u["permissions"], "iat": now, "exp": now + TTL}
+    if u["email"]:                       # like the real portal: only when the account has one
+        claims["email"] = u["email"]
+    if u.get("employee_no"):
+        claims["employee_no"] = u["employee_no"]
     access = jwt.encode({**claims, "client_id": CLIENT_ID}, PRIVATE, algorithm="RS256")
     idt = jwt.encode({**claims, **({"nonce": nonce} if nonce else {})}, PRIVATE, algorithm="RS256")
     rt = secrets.token_urlsafe(24)

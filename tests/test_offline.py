@@ -497,12 +497,24 @@ class FakePortal:
                                                     serialization.PublicFormat.SubjectPublicKeyInfo).decode()
         self.ttl, self.roles, self.aud, self.force_nonce, self.down = ttl, list(roles), "local-order", None, False
         self.codes, self.refresh, self.calls = {}, {}, []
+        # what the next tokens look like (tests change these to make bad tokens)
+        self.iss, self.email, self.sign_with = PORTAL, "aye@pahtama.com", self.private
+        self.permissions = ["checks.run", "history.view", "history.delete", "masterdata.view", "masterdata.upload"]
+
+    @staticmethod
+    def other_key():
+        """A key that isn't the portal's: tokens signed with it have a bad signature."""
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
 
     def approve(self, authorize_url):
         """The user signs in at the portal: returns (code, state) as the portal sends them back."""
         from urllib.parse import parse_qs, urlsplit
         q = {k: v[0] for k, v in parse_qs(urlsplit(authorize_url).query).items()}
-        assert q["client_id"] == "local-order" and q["code_challenge_method"] == "S256" and q["scope"] == "openid profile email"
+        assert q["client_id"] == "local-order" and q["code_challenge_method"] == "S256"
+        assert q["response_type"] == "code" and q["scope"] == "openid profile email roles"
         code = f"code-{len(self.codes)}-{q['state'][:6]}"
         self.codes[code] = q
         return code, q["state"]
@@ -511,13 +523,15 @@ class FakePortal:
         import jwt
         import time
         now = int(time.time())
-        claims = {"iss": PORTAL, "aud": self.aud, "sub": "7", "preferred_username": "aye", "name": "Aye Aye",
-                  "email": "aye@pahtama.com", "roles": self.roles, "permissions": [], "iat": now, "exp": now + self.ttl}
+        claims = {"iss": self.iss, "aud": self.aud, "sub": "7", "preferred_username": "aye", "name": "Aye Aye",
+                  "roles": self.roles, "permissions": self.permissions, "iat": now, "exp": now + self.ttl}
+        if self.email:                                       # only when the account has one, like UAM
+            claims["email"] = self.email
         id_claims = {**claims, **({"nonce": self.force_nonce or nonce} if nonce else {})}
         rt = f"rt-{len(self.calls)}"
         self.refresh[rt] = True
-        return {"access_token": jwt.encode(claims, self.private, algorithm="RS256"),
-                "id_token": jwt.encode(id_claims, self.private, algorithm="RS256"),
+        return {"access_token": jwt.encode(claims, self.sign_with, algorithm="RS256"),
+                "id_token": jwt.encode(id_claims, self.sign_with, algorithm="RS256"),
                 "refresh_token": rt, "expires_in": self.ttl, "token_type": "Bearer"}
 
     async def post(self, url, data):
@@ -662,3 +676,60 @@ def test_without_portal_only_this_pc(monkeypatch):
     assert this_pc.get("/api/history").status_code == 200
     s = this_pc.get("/api/status").json()
     assert s["sign_in"] is False and s["can_set_key"] is True and s["user"] is None
+    assert len(s["permissions"]) == 5                       # own PC: everything
+
+
+# ---------------------------------------------------------------- the UAM integration guide's checks
+
+def test_uam_guide_token_checks(monkeypatch, tmp_path):
+    """Good token; wrong issuer, wrong audience, expired and bad signature are refused (guide, step 6)."""
+    portal = _portal(monkeypatch, tmp_path)
+
+    def sign_in():
+        c = TestClient(app, client=("10.0.0.25", 50000))
+        return _sign_in(c, portal), c
+
+    r, c = sign_in()                                            # good token
+    assert r.status_code == 303 and c.get("/api/history").status_code == 200
+    bad = {"wrong issuer": {"iss": "http://another-portal.test"},
+           "wrong audience": {"aud": "promotion-approval"},
+           "expired": {"ttl": -120},                            # more than the 60 s clock difference allowed
+           "bad signature": {"sign_with": FakePortal.other_key()}}
+    for case, change in bad.items():
+        saved = {k: getattr(portal, k) for k in change}
+        for k, v in change.items():
+            setattr(portal, k, v)
+        r, c = sign_in()
+        assert r.status_code == 400 and "Sign-in didn" in r.text, case
+        assert c.get("/api/history").status_code == 401, case
+        for k, v in saved.items():
+            setattr(portal, k, v)
+
+
+def test_uam_guide_missing_permission_is_403(monkeypatch, tmp_path):
+    portal = _portal(monkeypatch, tmp_path)
+    portal.roles, portal.permissions = ["viewer"], ["history.view", "masterdata.view"]
+    c = TestClient(app, client=("10.0.0.25", 50000))
+    _sign_in(c, portal)
+    assert c.get("/api/history").status_code == 200
+    assert c.get("/api/master").status_code == 200
+    r = c.delete("/api/history/999999")
+    assert r.status_code == 403 and "history.delete" in r.json()["detail"]
+    assert c.post("/api/master", files={"file": ("m.xlsx", b"x")}).status_code == 403
+    assert c.post("/api/check", files={"po_file": ("po.xlsx", b"x"), "invoice_files": ("inv.pdf", b"x")}).status_code == 403
+    assert c.post("/api/delivery-check", files={"do_files": ("do.pdf", b"x")}).status_code == 403
+    assert c.get("/api/pos").status_code == 403
+    assert c.get("/api/status").json()["permissions"] == ["history.view", "masterdata.view"]
+
+
+def test_uam_guide_user_without_email(monkeypatch, tmp_path):
+    """Some staff have only an Employee No.: they can use the app (identified by sub, not email)."""
+    from app import db, sso
+    portal = _portal(monkeypatch, tmp_path)
+    portal.email = None
+    c = TestClient(app, client=("10.0.0.25", 50000))
+    assert _sign_in(c, portal).status_code == 303
+    assert c.get("/api/history").status_code == 200
+    assert c.get("/api/status").json()["user"]["email"] == ""
+    session = db.session_get(sso._hash(c.cookies.get(sso.COOKIE)))
+    assert session["user"]["sub"] == "7"

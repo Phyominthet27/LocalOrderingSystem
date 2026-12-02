@@ -101,7 +101,29 @@ It opens http://localhost:8000 in your browser. Keep the black window open while
 
 On the server everyone signs in with their **Access Portal (UAM) account**, the same account as PAF and the other
 company apps. Someone already signed in to the portal goes straight in. Who may use the app is managed in the portal:
-**Systems → Local Order Verification → give users a role**. Without a role the portal doesn't let them in.
+**Applications & Roles → Local Order Verification → give users a role**. Without a role the portal doesn't let them in.
+This follows the UAM integration guide's **pattern B (server-side sign-in)** with a **confidential** client.
+
+### Roles and permissions
+
+The app checks a **permission** on the server before each action (no permission → `403`); the names below are a
+contract: the UAM admin creates exactly these. Today there is **one role, `user`, with all five**; the admin can split
+it later (e.g. a read-only viewer) without a code change.
+
+| Permission | Allows |
+|---|---|
+| `checks.run` | invoice checks, delivery checks, packing lists |
+| `history.view` | the History tab, saved checks, PO delivery progress |
+| `history.delete` | deleting a saved check |
+| `masterdata.view` | seeing the master data |
+| `masterdata.upload` | uploading / replacing the master data for everyone |
+
+| Role | Permissions |
+|---|---|
+| `user` | `checks.run`, `history.view`, `history.delete`, `masterdata.view`, `masterdata.upload` |
+
+People are identified by the token's `sub` (never by email: some staff have none). On your own PC (no `PORTAL_URL`)
+everything is allowed.
 
 | `PORTAL_URL` in `.env` | What happens |
 |---|---|
@@ -126,11 +148,21 @@ Follow the handbook's **"Adding a new app"** with these values. `PORT` = the por
 
 **Before you start**
 1. Ask the admin for a port and to open it in AWS.
-2. In the Access Portal (http://52.77.202.222:8110), an admin adds the system:
-   - name **Local Order Verification**, client ID **`local-order`**
-   - redirect URI **`http://52.77.202.222:PORT/auth/callback`**, home URL **`http://52.77.202.222:PORT/`**
-   - a role (e.g. `user`), given to everyone in the order team.
-   If the portal gives the system a client secret, put it in `PORTAL_CLIENT_SECRET` below.
+2. Send the UAM admin the registration details (UAM integration guide, "What to send the UAM admin"):
+
+   | | Test server |
+   |---|---|
+   | App name | Local Order Verification |
+   | Description | Checks supplier invoices and deli notes against POs with AI and makes the warehouse packing list |
+   | Launch URL | `http://52.77.202.222:PORT/` |
+   | Redirect URI | `http://52.77.202.222:PORT/auth/callback` |
+   | Web origins | none (server-side sign-in) |
+   | Client type | **confidential** (server, client secret) |
+   | Roles and permissions | role `user` = `checks.run`, `history.view`, `history.delete`, `masterdata.view`, `masterdata.upload` |
+   | Who gets `user` | the order team members |
+
+   You get back the **client ID** (put it in `PORTAL_CLIENT_ID`) and the **client secret** (shown once; put it in
+   `PORTAL_CLIENT_SECRET` in the server's `.env`, never in Git or chat).
 
 **On the server** (after `ssh`), in the handbook's order:
 
