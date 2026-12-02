@@ -6,11 +6,13 @@ Tables
 - deliveries     one row per delivered item per delivery order (used for cumulative delivery progress)
 - master_items   product master data (SAP item <-> supplier product name), one shared copy for all users
 - master_meta    which file the master data came from and when it was uploaded
+- sessions       who is signed in through the Access Portal (only when PORTAL_URL is set; see sso.py)
 """
 import datetime as dt
 import json
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -85,6 +87,14 @@ CREATE TABLE IF NOT EXISTS master_meta (
     uploaded_at TEXT,
     row_count INTEGER,
     columns TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_json TEXT NOT NULL,
+    refresh_token TEXT,
+    access_expires REAL NOT NULL,
+    expires REAL NOT NULL,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -287,6 +297,39 @@ def master_meta() -> Optional[Dict[str, Any]]:
     d["columns"] = json.loads(d["columns"] or "[]")
     d.update(dict(stats))
     return d
+
+
+# ---------------------------------------------------------------- sign-in sessions (Access Portal)
+# id = sha256 of the browser's cookie value, so a copy of this file can't be used to sign in.
+
+def session_create(sid_hash: str, user: Dict[str, Any], refresh_token: Optional[str],
+                   access_expires: float, expires: float) -> None:
+    with _conn() as con:
+        con.execute("DELETE FROM sessions WHERE expires < ?", (time.time(),))
+        con.execute("""INSERT INTO sessions (id, user_json, refresh_token, access_expires, expires, created_at)
+                       VALUES (?,?,?,?,?,?)""",
+                    (sid_hash, json.dumps(user), refresh_token, access_expires, expires, _now()))
+
+
+def session_get(sid_hash: str) -> Optional[Dict[str, Any]]:
+    with _conn() as con:
+        r = con.execute("SELECT * FROM sessions WHERE id = ? AND expires > ?", (sid_hash, time.time())).fetchone()
+    if not r:
+        return None
+    return {"user": json.loads(r["user_json"]), "refresh_token": r["refresh_token"],
+            "access_expires": r["access_expires"], "expires": r["expires"]}
+
+
+def session_update(sid_hash: str, user: Dict[str, Any], refresh_token: Optional[str],
+                   access_expires: float, expires: float) -> None:
+    with _conn() as con:
+        con.execute("UPDATE sessions SET user_json = ?, refresh_token = ?, access_expires = ?, expires = ? WHERE id = ?",
+                    (json.dumps(user), refresh_token, access_expires, expires, sid_hash))
+
+
+def session_delete(sid_hash: str) -> None:
+    with _conn() as con:
+        con.execute("DELETE FROM sessions WHERE id = ?", (sid_hash,))
 
 
 init()

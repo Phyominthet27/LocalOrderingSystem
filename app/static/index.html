@@ -17,7 +17,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=11">
+<link rel="stylesheet" href="/static/app.css?v=12">
 </head>
 <body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -49,6 +49,14 @@
     <span class="t-ink"></span>
   </div>
   <div class="ai-chip" id="ai-chip"><span class="pulse"></span><span id="ai-text">Connecting…</span></div>
+  <!-- who is signed in through the Access Portal (only on the server) -->
+  <div class="user-chip hidden" id="user-chip">
+    <span class="avatar" id="user-initials" aria-hidden="true"></span>
+    <span class="user-name" id="user-name"></span>
+    <button class="icon-btn signout" id="btn-signout" title="Sign out (also signs you out of the Access Portal)" aria-label="Sign out">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></svg>
+    </button>
+  </div>
 </header>
 
 <main>
@@ -59,7 +67,7 @@
     </div>
     <div class="grow">
       <h3>Connect Claude</h3>
-      <p class="muted">Paste your Anthropic API key. It is saved only in the <code>.env</code> file on this PC.</p>
+      <p class="muted" id="setup-text">Paste your Anthropic API key. It is saved only in the <code>.env</code> file on this PC.</p>
     </div>
     <input id="api-key" type="password" placeholder="sk-ant-..." autocomplete="off" style="max-width:340px">
     <button class="btn-primary" id="btn-key">Save key</button>
@@ -276,6 +284,6 @@
   </div>
 </div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=11"></script>
+<script src="/static/app.js?v=12"></script>
 </body>
 </html>

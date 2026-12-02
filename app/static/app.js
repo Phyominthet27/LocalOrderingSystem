@@ -40,6 +40,11 @@ const api = {
   async req(url, opts = {}) {
     let res;
     try { res = await fetch(url, opts); } catch { throw new Error("Cannot reach the app server. Is the black window still open?"); }
+    if (res.status === 401) {
+      // Access Portal sign-in ended (idle, signed out elsewhere, or access removed): reloading signs in again
+      let j = {}; try { j = await res.clone().json(); } catch { /* not json */ }
+      if (j.sign_in) { location.reload(); throw new Error("Your sign-in has ended - signing in again…"); }
+    }
     if (!res.ok) {
       let msg = `Server error (${res.status})`;
       try { const j = await res.json(); msg = typeof j.detail === "string" ? j.detail : (j.detail?.[0]?.msg || msg); } catch { /* not json */ }
@@ -256,6 +261,14 @@ async function loadStatus() {
   try {
     const s = await api.get("/api/status");
     $("#setup").classList.toggle("hidden", s.api_key_set);
+    // On the server the key is set by the admin in the server's .env, never from a browser
+    $("#api-key").classList.toggle("hidden", !s.can_set_key);
+    $("#btn-key").classList.toggle("hidden", !s.can_set_key);
+    if (!s.can_set_key) {
+      $("#setup-text").innerHTML = "The AI key is not set on this server yet. Ask the admin to add " +
+        "<code>ANTHROPIC_API_KEY</code> to the server's <code>.env</code> file and restart the app.";
+    }
+    setUser(s.user);
     const chip = $("#ai-chip");
     chip.className = "ai-chip " + (s.mock ? "demo" : s.api_key_set ? "on" : "off");
     $("#ai-text").textContent = s.mock ? "Demo mode" : s.api_key_set ? "AI online" : "AI not connected";
@@ -274,6 +287,22 @@ function setMasterChip(meta) {
   $("#md-count").textContent = meta ? fmt(meta.row_count, 0) : "";
 }
 $("#md-chip").addEventListener("click", () => showView("master"));
+
+// Signed in through the Access Portal (server only): name in the header + Sign out
+function setUser(user) {
+  $("#user-chip").classList.toggle("hidden", !user);
+  if (!user) return;
+  const name = user.name || user.username;
+  $("#user-name").textContent = name;
+  $("#user-initials").textContent = name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+  $("#user-chip").title = [name, user.email, user.roles?.length ? `Role: ${user.roles.join(", ")}` : ""].filter(Boolean).join("\n");
+}
+$("#btn-signout").addEventListener("click", () => {
+  // a POST, so another website can't sign people out with a link
+  const form = document.createElement("form");
+  form.method = "post"; form.action = "/auth/logout";
+  document.body.appendChild(form); form.submit();
+});
 $("#btn-key").addEventListener("click", async () => {
   try {
     await api.post("/api/settings/api-key", { api_key: $("#api-key").value });

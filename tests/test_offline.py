@@ -16,6 +16,8 @@ from app.po_reader import spreadsheet_to_text  # noqa: E402
 from app.schemas import InvoiceLine, LineMatch  # noqa: E402
 from app.validation import pcs_per_carton, validate  # noqa: E402
 
+LOCAL = ("127.0.0.1", 50000)  # requests from the PC the app runs on (no sign-in without PORTAL_URL)
+
 
 def test_pack_size():
     assert pcs_per_carton("1x60") == 60
@@ -110,7 +112,7 @@ def test_po_reader_xlsx():
 
 
 def test_end_to_end_api_and_excel():
-    client = TestClient(app)
+    client = TestClient(app, client=LOCAL)
     wb = openpyxl.Workbook()
     wb.active.append(["dummy", 1])
     buf = io.BytesIO()
@@ -142,7 +144,7 @@ def _xlsx_bytes():
 
 
 def test_history_saved_and_packing_list_attached():
-    client = TestClient(app)
+    client = TestClient(app, client=LOCAL)
     r = client.post("/api/check", files={"po_file": ("po.xlsx", _xlsx_bytes()), "invoice_file": ("inv.pdf", b"%PDF")})
     data = r.json()
     cid = data["check_id"]
@@ -186,7 +188,7 @@ def test_unusual_price_change_flagged_red():
 
 
 def test_delivery_progress_multiple_files_and_history():
-    client = TestClient(app)
+    client = TestClient(app, client=LOCAL)
     files = [("do_files", ("DO-001.pdf", b"%PDF")), ("do_files", ("DO-002.pdf", b"%PDF")),
              ("po_file", ("po.xlsx", _xlsx_bytes()))]
     r = client.post("/api/delivery-check", files=files, data={"include_history": "true"})
@@ -215,7 +217,7 @@ def test_delivery_progress_multiple_files_and_history():
 # ---------------------------------------------------------------- delivery check: invoice vs deli note, then PO
 
 def test_delivery_check_invoice_and_deli_note_must_agree_before_deducting():
-    client = TestClient(app)
+    client = TestClient(app, client=LOCAL)
     for h in client.get("/api/history?kind=delivery").json():  # start this PO from zero deliveries
         client.delete(f"/api/history/{h['id']}")
     po_id = client.post("/api/check", files={"po_file": ("po.xlsx", _xlsx_bytes()),
@@ -269,7 +271,7 @@ def test_delivery_check_deli_note_without_invoice_line_is_not_deducted():
 # ---------------------------------------------------------------- several invoices in one check
 
 def test_multiple_invoice_files_pages_and_totals():
-    client = TestClient(app)
+    client = TestClient(app, client=LOCAL)
     files = [("po_file", ("po.xlsx", _xlsx_bytes())),
              ("invoice_files", ("inv.pdf", b"%PDF-a")),
              ("invoice_files", ("inv-page2.pdf", b"%PDF-b")),      # no invoice no. -> page 2 of inv.pdf
@@ -363,7 +365,7 @@ def test_master_parse_team_layout():
 
 def test_master_upload_is_shared_and_used_by_checks():
     from app import db
-    client = TestClient(app)
+    client = TestClient(app, client=LOCAL)
     try:
         r = client.post("/api/master", files={"file": ("Master Data.xlsx", _master_xlsx(HONESTY_ROWS))})
         assert r.status_code == 200, r.text
@@ -474,3 +476,189 @@ def test_packing_qty_split():
     assert packing_qty({"ctn": 110, "pcs": 6600}, 60) == (110, None)
     assert packing_qty({"pcs": 75}, None) == (None, 75)
     assert packing_qty({"ctn": 2.5}, None) == (2.5, None)
+
+
+# ---------------------------------------------------------------- sign-in through the Access Portal (UAM)
+
+PORTAL = "http://portal.test"
+APP = "http://app.test"
+
+
+class FakePortal:
+    """Stands in for the Access Portal's /oauth/token and /oauth/revoke (no network)."""
+
+    def __init__(self, ttl=900, roles=("user",)):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption())
+        self.public = key.public_key().public_bytes(serialization.Encoding.PEM,
+                                                    serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        self.ttl, self.roles, self.aud, self.force_nonce, self.down = ttl, list(roles), "local-order", None, False
+        self.codes, self.refresh, self.calls = {}, {}, []
+
+    def approve(self, authorize_url):
+        """The user signs in at the portal: returns (code, state) as the portal sends them back."""
+        from urllib.parse import parse_qs, urlsplit
+        q = {k: v[0] for k, v in parse_qs(urlsplit(authorize_url).query).items()}
+        assert q["client_id"] == "local-order" and q["code_challenge_method"] == "S256" and q["scope"] == "openid profile email"
+        code = f"code-{len(self.codes)}-{q['state'][:6]}"
+        self.codes[code] = q
+        return code, q["state"]
+
+    def _tokens(self, nonce=None):
+        import jwt
+        import time
+        now = int(time.time())
+        claims = {"iss": PORTAL, "aud": self.aud, "sub": "7", "preferred_username": "aye", "name": "Aye Aye",
+                  "email": "aye@pahtama.com", "roles": self.roles, "permissions": [], "iat": now, "exp": now + self.ttl}
+        id_claims = {**claims, **({"nonce": self.force_nonce or nonce} if nonce else {})}
+        rt = f"rt-{len(self.calls)}"
+        self.refresh[rt] = True
+        return {"access_token": jwt.encode(claims, self.private, algorithm="RS256"),
+                "id_token": jwt.encode(id_claims, self.private, algorithm="RS256"),
+                "refresh_token": rt, "expires_in": self.ttl, "token_type": "Bearer"}
+
+    async def post(self, url, data):
+        import base64
+        import hashlib
+        import httpx
+        self.calls.append((url.rsplit("/", 1)[-1], data.get("grant_type"), dict(data)))
+        if self.down:
+            raise httpx.ConnectError("portal is down")
+        if url.endswith("/oauth/revoke"):
+            self.refresh.pop(data["token"], None)
+            return 200, {}
+        if data["grant_type"] == "authorization_code":
+            q = self.codes.pop(data["code"], None)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(data["code_verifier"].encode()).digest()).rstrip(b"=")
+            if not q or q["redirect_uri"] != data["redirect_uri"] or challenge.decode() != q["code_challenge"]:
+                return 400, {"error": "invalid_grant"}
+            return 200, self._tokens(q["nonce"])
+        if data["grant_type"] == "refresh_token":
+            if not self.refresh.pop(data["refresh_token"], None) or not self.roles:
+                return 400, {"error": "invalid_grant", "error_description": "User no longer has access"}
+            return 200, self._tokens()
+        return 400, {"error": "unsupported_grant_type"}
+
+
+def _portal(monkeypatch, tmp_path, **kw):
+    from app import config, sso
+    portal = FakePortal(**kw)
+    key_file = tmp_path / "portal_public_key.pem"
+    key_file.write_text(portal.public)
+    for name, value in {"PORTAL_URL": PORTAL, "PORTAL_ISSUER": PORTAL, "PORTAL_INTERNAL_URL": PORTAL,
+                        "PORTAL_CLIENT_ID": "local-order", "PORTAL_CLIENT_SECRET": "", "APP_URL": APP,
+                        "PORTAL_PUBLIC_KEY_FILE": str(key_file)}.items():
+        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(sso, "_post", portal.post)
+    monkeypatch.setattr(sso, "_key", {})
+    return portal
+
+
+def _sign_in(client, portal, next_path="/"):
+    r = client.get("/auth/login", params={"next": next_path}, follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"].startswith(PORTAL + "/oauth/authorize?")
+    code, state = portal.approve(r.headers["location"])
+    return client.get("/auth/callback", params={"code": code, "state": state}, follow_redirects=False)
+
+
+def test_portal_sign_in(monkeypatch, tmp_path):
+    from app import sso
+    portal = _portal(monkeypatch, tmp_path)
+    c = TestClient(app, client=("10.0.0.25", 50000))
+    r = c.get("/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/auth/login?next=%2F"
+    r = c.get("/api/history")
+    assert r.status_code == 401 and r.json()["sign_in"] is True
+    assert c.get("/healthz").json() == {"ok": True}                       # server check without signing in
+    r = _sign_in(c, portal, "/")
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    assert "httponly" in r.headers["set-cookie"].lower() and sso.COOKIE in r.headers["set-cookie"]
+    assert c.get("/api/history").status_code == 200
+    assert 'id="view-invoice"' in c.get("/").text
+    s = c.get("/api/status").json()
+    assert s["sign_in"] is True and s["can_set_key"] is False
+    assert s["user"] == {"name": "Aye Aye", "username": "aye", "email": "aye@pahtama.com", "roles": ["user"]}
+    # the API key can't be changed from a browser on the server
+    assert c.post("/api/settings/api-key", json={"api_key": "sk-ant-" + "x" * 30}).status_code == 403
+    # the server PC itself has to sign in too
+    assert TestClient(app, client=LOCAL).get("/api/history").status_code == 401
+
+
+def test_portal_sign_in_refuses_bad_answers(monkeypatch, tmp_path):
+    portal = _portal(monkeypatch, tmp_path)
+    c = TestClient(app, client=("10.0.0.25", 50000))
+    # a callback that this browser didn't start
+    r = c.get("/auth/callback", params={"code": "x", "state": "made-up"})
+    assert r.status_code == 400 and "Sign in again" in r.text
+    # the portal says the user has no role in this app
+    r = c.get("/auth/callback", params={"error": "access_denied"})
+    assert r.status_code == 403 and "No access yet" in r.text
+    # a token issued for another app (e.g. PAF) is not accepted here
+    portal.aud = "promotion-approval"
+    assert "Sign-in didn&#x27;t work" in _sign_in(c, portal).text
+    # a replayed ID token (wrong nonce) is not accepted
+    portal.aud, portal.force_nonce = "local-order", "someone-elses-nonce"
+    r = _sign_in(c, portal)
+    assert r.status_code == 400 and "nonce" in r.text
+    assert c.get("/api/history").status_code == 401
+    # only pages of this app after signing in, never another website
+    from app.sso import safe_next
+    assert [safe_next(p) for p in ("//evil.example", "https://evil.example", "/auth/login", "/x?y=1")] == \
+        ["/", "/", "/", "/x?y=1"]
+
+
+def _token_runs_out():
+    """Make every session due for a re-check with the portal (as after 15 minutes)."""
+    import time
+    from app import db
+    with db._conn() as con:
+        con.execute("UPDATE sessions SET access_expires = ?", (time.time() - 1,))
+
+
+def test_portal_access_is_rechecked_when_the_token_runs_out(monkeypatch, tmp_path):
+    portal = _portal(monkeypatch, tmp_path)
+    c = TestClient(app, client=("10.0.0.25", 50000))
+    _sign_in(c, portal)
+    assert c.get("/api/history").status_code == 200
+    assert not [x for x in portal.calls if x[1] == "refresh_token"]       # not due yet: no call to the portal
+    _token_runs_out()
+    assert c.get("/api/history").status_code == 200
+    refreshes = [x for x in portal.calls if x[1] == "refresh_token"]
+    assert len(refreshes) == 1 and refreshes[0][2]["refresh_token"] == "rt-1"
+    _token_runs_out()
+    portal.down = True                                      # portal briefly unreachable: stay signed in
+    assert c.get("/api/history").status_code == 200
+    _token_runs_out()
+    portal.down, portal.roles = False, []                   # role removed in the portal: access ends
+    r = c.get("/api/history")
+    assert r.status_code == 401 and r.json()["sign_in"] is True
+    assert c.get("/api/history").status_code == 401         # and the session is gone
+
+def test_portal_sign_out(monkeypatch, tmp_path):
+    portal = _portal(monkeypatch, tmp_path)
+    c = TestClient(app, client=("10.0.0.25", 50000))
+    _sign_in(c, portal)
+    assert c.get("/api/history").status_code == 200
+    r = c.post("/auth/logout", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == (PORTAL + "/oauth/logout?client_id=local-order&post_logout_redirect_uri="
+                                     "http%3A%2F%2Fapp.test%2F")
+    assert any(x[0] == "revoke" for x in portal.calls)      # its refresh token is cancelled at the portal
+    assert c.get("/api/history").status_code == 401
+
+
+def test_without_portal_only_this_pc(monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "PORTAL_URL", "")
+    other_pc = TestClient(app, client=("10.0.0.25", 50000))
+    assert other_pc.get("/api/history").status_code == 403
+    r = other_pc.get("/")
+    assert r.status_code == 403 and "Not available from this computer" in r.text
+    assert other_pc.get("/healthz").status_code == 200
+    this_pc = TestClient(app, client=LOCAL)
+    assert this_pc.get("/api/history").status_code == 200
+    s = this_pc.get("/api/status").json()
+    assert s["sign_in"] is False and s["can_set_key"] is True and s["user"] is None

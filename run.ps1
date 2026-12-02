@@ -37,7 +37,7 @@ if (-not (Test-Path ".env")) { Copy-Item .env.example .env }
 Start-Job -ArgumentList $Url -ScriptBlock {
     param($u)
     for ($i = 0; $i -lt 60; $i++) {
-        try { Invoke-WebRequest "$u/api/status" -UseBasicParsing -TimeoutSec 1 | Out-Null; Start-Process $u; return } catch { Start-Sleep -Milliseconds 500 }
+        try { Invoke-WebRequest "$u/healthz" -UseBasicParsing -TimeoutSec 1 | Out-Null; Start-Process $u; return } catch { Start-Sleep -Milliseconds 500 }
     }
 } | Out-Null
 

@@ -97,6 +97,97 @@ It opens http://localhost:8000 in your browser. Keep the black window open while
 **Demo without an API key:** set `MOCK_AI=1` in `.env`. The app then returns fixed sample data
 (Honesty / HS261002 / Moshi chips) for any uploaded files.
 
+## Sign-in: the company Access Portal (like PAF)
+
+On the server everyone signs in with their **Access Portal (UAM) account**, the same account as PAF and the other
+company apps. Someone already signed in to the portal goes straight in. Who may use the app is managed in the portal:
+**Systems → Local Order Verification → give users a role**. Without a role the portal doesn't let them in.
+
+| `PORTAL_URL` in `.env` | What happens |
+|---|---|
+| empty (your own PC) | No sign-in, as before. The app answers **only on this PC**; another computer gets "Not available". |
+| set (the server) | Every page asks for the Access Portal sign-in. The header shows the user's name and a **Sign out** button (it signs out of the portal too, like PAF). |
+
+- The app's server does the standard OpenID Connect sign-in itself (code + PKCE), checks the portal's tokens with the
+  portal's public key, and keeps a session cookie (HttpOnly). Details: [app/sso.py](app/sso.py).
+- Every 15 minutes (when the portal's access token runs out) the app asks the portal again: a user whose role was removed
+  or whose account was disabled loses access then. Unused for `SESSION_HOURS` (12) → sign in again.
+- On the server the API key is set only in the server's `.env`; the Setup box doesn't accept a key from a browser.
+- **Try it on your PC** with the local test portal (it stands in for UAM, like PAF's test-portal):
+  ```powershell
+  .\.venv\Scripts\python.exe -m uvicorn tools.test_portal:app --port 5190
+  ```
+  then start the app with `PORTAL_URL=http://localhost:5190` and `APP_URL=http://localhost:8000` in `.env`
+  (remove them again afterwards).
+
+## Run on the company server (pg-test-server handbook)
+
+Follow the handbook's **"Adding a new app"** with these values. `PORT` = the port the admin gives you (8130 and up).
+
+**Before you start**
+1. Ask the admin for a port and to open it in AWS.
+2. In the Access Portal (http://52.77.202.222:8110), an admin adds the system:
+   - name **Local Order Verification**, client ID **`local-order`**
+   - redirect URI **`http://52.77.202.222:PORT/auth/callback`**, home URL **`http://52.77.202.222:PORT/`**
+   - a role (e.g. `user`), given to everyone in the order team.
+   If the portal gives the system a client secret, put it in `PORTAL_CLIENT_SECRET` below.
+
+**On the server** (after `ssh`), in the handbook's order:
+
+| Handbook step | For this app |
+|---|---|
+| 3.2 GitHub key | `APP=localorder`, then steps b–f as written |
+| 3.3 Download | `sudo -u apps git clone gh-localorder:Phyominthet27/LocalOrderingSystem.git /srv/localorder` |
+| 3.4 Database | **Skip.** The app keeps its own file `/srv/localorder/data/history.db` |
+| 3.5 Settings | the `.env` below, then `sudo chmod 600 /srv/localorder/.env` |
+| 3.6 Install | the Python steps, run in `/srv/localorder` (no `backend` folder, no `npm`) |
+| 3.7 Service | the service below, then `daemon-reload`, `enable --now localorder`, `ufw allow PORT/tcp` |
+| 3.8 Check | `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:PORT/healthz` → `200` |
+
+3.5 settings (replace `PORT`):
+```bash
+sudo -u apps tee /srv/localorder/.env >/dev/null <<EOF
+PORTAL_URL=http://52.77.202.222:8110
+PORTAL_INTERNAL_URL=http://127.0.0.1:8110
+PORTAL_CLIENT_ID=local-order
+APP_URL=http://52.77.202.222:PORT
+ANTHROPIC_API_KEY=
+EOF
+```
+Then add the API key with `sudo -u apps nano /srv/localorder/.env` (never paste it into chat or a screenshot).
+
+3.6 install:
+```bash
+cd /srv/localorder
+sudo -u apps uv venv --python 3.12 .venv
+sudo -u apps uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+3.7 service (replace `PORT`):
+```bash
+sudo tee /etc/systemd/system/localorder.service >/dev/null <<'EOF'
+[Unit]
+Description=Local Order Verification
+After=network-online.target
+[Service]
+User=apps
+WorkingDirectory=/srv/localorder
+ExecStart=/srv/localorder/.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port PORT
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+**Then:** open `http://52.77.202.222:PORT`, sign in with your portal account, and upload the master data once
+(Master Data tab). Tell the admin the app is ready, so they list it and switch on automatic updates (a push to
+`main` then goes live within a minute, like PAF).
+
+- **Back up `/srv/localorder/data/`**: it holds the history, prices, deliveries and master data. It is not in the
+  shared database, and the handbook's "Start over" deletes it.
+- The handbook asks not to use real customer data or your real company password on this test server (plain `http://`).
+
 ## Tests
 
 ```powershell
@@ -107,7 +198,9 @@ It opens http://localhost:8000 in your browser. Keep the black window open while
 ## Project layout
 
 ```
-app/main.py          FastAPI routes: /api/check, /api/validate, /api/packing-list
+app/main.py          FastAPI routes: /api/check, /api/validate, /api/packing-list, sign-in check, /auth/*
+app/sso.py           Sign-in through the company Access Portal (OpenID Connect, like PAF)
+tools/test_portal.py Local stand-in for the Access Portal, to try the sign-in on a PC
 app/ai.py            Claude calls (PO extraction, invoice OCR, line matching), using structured JSON outputs
 app/po_reader.py     Excel/CSV PO -> text for Claude (works with any column layout)
 app/validation.py    Qty / price / UOM / amount checks and the packing list draft

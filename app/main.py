@@ -10,12 +10,14 @@ import os
 import re
 from typing import List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from urllib.parse import urlencode
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db, delivery, master_data, price_history
+from . import config, db, delivery, master_data, price_history, sso
 
 if os.environ.get("MOCK_AI") == "1":
     from . import mock_ai as ai
@@ -30,6 +32,83 @@ log = logging.getLogger("local_order")
 app = FastAPI(title="Local Order Document Verification")
 STATIC = config.BASE_DIR / "app" / "static"
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+# ---------------------------------------------------------------- sign-in (company Access Portal, see sso.py)
+
+@app.middleware("http")
+async def require_sign_in(request: Request, call_next):
+    """Every page and API call needs a sign-in through the Access Portal, except the sign-in pages themselves
+    and the static files. Without PORTAL_URL (your own PC) there is no sign-in, but only this PC is answered."""
+    path = request.url.path
+    request.state.user = None
+    if sso.is_open(path):
+        return await call_next(request)
+    if not sso.enabled():
+        if sso.is_local(request):
+            return await call_next(request)
+        msg = ("This app only opens on the computer it runs on. To share it, the admin connects it to the "
+               "Access Portal (PORTAL_URL in .env).")
+        if path.startswith("/api/"):
+            return JSONResponse({"detail": msg}, status_code=403)
+        return sso.message_page("Not available from this computer", msg, status=403, retry=False)
+    user = await sso.current_user(request)
+    if user:
+        request.state.user = user
+        return await call_next(request)
+    if path.startswith("/api/"):
+        return JSONResponse({"detail": "Your sign-in has ended. Please sign in again.", "sign_in": True},
+                            status_code=401)
+    return RedirectResponse("/auth/login?" + urlencode({"next": path}), status_code=303)
+
+
+@app.get("/healthz")
+def healthz():
+    """For the server check (curl): answers without signing in."""
+    return {"ok": True}
+
+
+@app.get("/auth/login")
+def auth_login(request: Request, next: str = "/"):
+    if not sso.enabled():
+        return RedirectResponse("/", status_code=303)
+    url, state = sso.start(request, next)
+    response = RedirectResponse(url, status_code=302)
+    response.set_cookie(sso.STATE_COOKIE, state, max_age=sso.PENDING_SECONDS, httponly=True, samesite="lax",
+                        secure=sso.cookie_secure(request), path="/auth")
+    return response
+
+
+@app.get("/auth/callback")
+async def auth_callback(request: Request, code: str = "", state: str = "", error: str = "",
+                        error_description: str = ""):
+    if not sso.enabled():
+        return RedirectResponse("/", status_code=303)
+    if error:
+        if error == "access_denied":
+            return sso.message_page("No access yet", "Your account has no role in Local Order Verification. Ask "
+                                    "the Access Portal admin to give you one.", status=403)
+        return sso.message_page("Sign-in didn't work", error_description or error)
+    try:
+        sid, next_path = await sso.finish(request, code, state)
+    except sso.PortalDown as e:
+        return sso.message_page("Can't reach the Access Portal", f"{e} Try again in a minute.", status=503)
+    except sso.SignInError as e:
+        return sso.message_page("Sign-in didn't work", str(e))
+    response = RedirectResponse(next_path, status_code=303)
+    response.set_cookie(sso.COOKIE, sid, max_age=int(config.SESSION_HOURS * 3600), httponly=True, samesite="lax",
+                        secure=sso.cookie_secure(request), path="/")
+    response.delete_cookie(sso.STATE_COOKIE, path="/auth")
+    return response
+
+
+@app.post("/auth/logout")
+async def auth_logout(request: Request):
+    """Sign out here and at the Access Portal (every company system), then back to this app's sign-in."""
+    target = await sso.logout(request) if sso.enabled() else "/"
+    response = RedirectResponse(target, status_code=303)
+    response.delete_cookie(sso.COOKIE, path="/")
+    return response
 
 
 async def _read_upload(f: UploadFile) -> bytes:
@@ -47,10 +126,13 @@ def index():
 
 
 @app.get("/api/status")
-def status():
+def status(request: Request):
     mock = os.environ.get("MOCK_AI") == "1"
+    user = request.state.user
     return {"mock": mock, "api_key_set": mock or bool(os.environ.get("ANTHROPIC_API_KEY", "").startswith("sk-ant-")),
-            "model": config.CLAUDE_MODEL, "unusual_price_pct": config.UNUSUAL_PRICE_PCT, "master": db.master_meta()}
+            "model": config.CLAUDE_MODEL, "unusual_price_pct": config.UNUSUAL_PRICE_PCT, "master": db.master_meta(),
+            "sign_in": sso.enabled(), "can_set_key": not sso.enabled(),
+            "user": {k: user[k] for k in ("name", "username", "email", "roles")} if user else None}
 
 
 class _KeyBody(BaseModel):
@@ -59,7 +141,12 @@ class _KeyBody(BaseModel):
 
 @app.post("/api/settings/api-key")
 def set_api_key(body: _KeyBody):
-    """Save the Anthropic API key to .env (the server listens on localhost only)."""
+    """Save the Anthropic API key to .env - only on a PC without sign-in (it answers only that PC).
+
+    On the server the admin puts the key in the server's .env; it can't be changed from a browser.
+    """
+    if sso.enabled():
+        raise HTTPException(403, "On the server the API key is set by the admin in the server's .env file.")
     key = body.api_key.strip()
     if not re.fullmatch(r"sk-ant-[A-Za-z0-9_\-]{20,}", key):
         raise HTTPException(400, "That does not look like an Anthropic API key (it should start with sk-ant-).")

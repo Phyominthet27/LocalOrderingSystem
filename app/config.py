@@ -40,6 +40,17 @@ PRICE_TOLERANCE_PCT = float(os.environ.get("PRICE_TOLERANCE_PCT", "0"))
 # A price change vs the last checked price at or above this percent is flagged as unusual (red)
 UNUSUAL_PRICE_PCT = float(os.environ.get("UNUSUAL_PRICE_PCT", "10"))
 DB_PATH = Path(os.environ.get("LOCAL_ORDER_DB", str(BASE_DIR / "data" / "history.db")))
+
+# ---- Sign-in through the company Access Portal (UAM), like PAF. PORTAL_URL empty = no sign-in (this PC only).
+PORTAL_URL = os.environ.get("PORTAL_URL", "").strip().rstrip("/")            # what browsers open
+PORTAL_ISSUER = os.environ.get("PORTAL_ISSUER", "").strip().rstrip("/") or PORTAL_URL   # "iss" in its tokens
+PORTAL_INTERNAL_URL = os.environ.get("PORTAL_INTERNAL_URL", "").strip().rstrip("/") or PORTAL_URL  # server -> portal
+PORTAL_CLIENT_ID = os.environ.get("PORTAL_CLIENT_ID", "local-order").strip()
+PORTAL_CLIENT_SECRET = os.environ.get("PORTAL_CLIENT_SECRET", "").strip()
+PORTAL_PUBLIC_KEY_FILE = os.environ.get("PORTAL_PUBLIC_KEY_FILE", "").strip()  # empty = download from the portal
+APP_URL = os.environ.get("APP_URL", "").strip().rstrip("/")                  # this app as browsers open it
+SESSION_HOURS = float(os.environ.get("SESSION_HOURS", "12"))                 # idle time before signing in again
+
 MAX_DELIVERY_FILES = 20
 MAX_INVOICE_FILES = 10
 MAX_UPLOAD_MB = 30
