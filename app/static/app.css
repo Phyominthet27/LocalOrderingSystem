@@ -599,6 +599,7 @@ table.recon { min-width: 1020px; }
 table.recon td { vertical-align: top; }
 .rs-desc { font-size: 13px; }
 .rs-qty { font: 600 15px var(--mono); margin: 4px 0 2px; }
+.rs-written { font-style: italic; }
 .recon-note { margin-top: 6px; max-width: 260px; }
 .ded { font: 700 12px var(--font); white-space: nowrap; padding: 4px 10px; border-radius: 999px; border: 1px solid; display: inline-block; }
 .ded.yes { color: var(--pass-ink-2); border-color: rgba(52, 211, 153, .4); background: rgba(52, 211, 153, .1); }

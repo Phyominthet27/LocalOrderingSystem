@@ -8,7 +8,8 @@ Invoice file names pick the demo data:
 - "second"     -> a second invoice INV-2611-0458 with the remaining 10 ctn of Seaweed
 - "page2"      -> a later page without an invoice number (joined to the file before it)
 - "kansein"    -> a Kan Sein invoice counted in PCS (use with a PO file that contains "TAMARIND")
-- "DO-001" etc -> the invoice for that demo deli note (add "short" for 200 pcs less seaweed than delivered)
+- "DO-001" etc -> the invoice for that demo deli note (add "short" for 200 pcs less seaweed than delivered,
+                  "unitmix" for seaweed written as 20 cartons without a unit while the deli note says 1,200 PCS)
 - anything else -> invoice INV-2611-0457
 """
 import re
@@ -48,6 +49,15 @@ async def extract_invoice(filename: str, data: bytes) -> Invoice:
     if do_ref:  # the invoice for a demo deli note: same items and quantities ("short" = 200 pcs less seaweed)
         first = "1" in do_ref.group(0)
         bbq, seaweed = (60 if first else 50), (1000 if "short" in name else 1200)
+        if "unitmix" in name:  # seaweed written as cartons without a unit (20), the deli note says 1,200 PCS
+            return Invoice(
+                supplier_name="Honesty Trading Co., Ltd", invoice_no=f"INV-{do_ref.group(0).upper()}",
+                invoice_date="2026-11-05", po_reference="HS261002", currency="MMK", lines=[
+                    InvoiceLine(description="Moshi BBQ Original Chips 65g", qty=bbq, uom="CTN", unit_price=72000,
+                                amount=bbq * 72000, packing_size="1x60"),
+                    InvoiceLine(description="Moshi Seaweed Chips 65g", qty=seaweed / 60, unit_price=72000,
+                                amount=seaweed * 1200),
+                ])
         return Invoice(
             supplier_name="Honesty Trading Co., Ltd", invoice_no=f"INV-{do_ref.group(0).upper()}",
             invoice_date="2026-11-05" if first else "2026-11-12", po_reference="HS261002", currency="MMK",

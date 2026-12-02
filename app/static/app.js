@@ -805,10 +805,11 @@ function itemRow(it, i) {
 
 // Step 1 table: what the supplier invoice says vs what the deli note says, per PO item
 const RECON_LABEL = { match: "Agree", mismatch: "Qty differs", no_invoice: "Not on invoice", no_deli: "Not on deli note", unknown: "Check" };
-function reconSide(descs, q, alt, unit, docs) {
+function reconSide(descs, q, alt, unit, docs, written) {
   if (!descs.length) return '<span class="red-text">Missing</span>';
   return `<div class="rs-desc">${descs.map(esc).join("<br>")}</div>
     <div class="rs-qty">${q == null ? "–" : fmt(q)} <span class="unit">${esc(unit)}</span>${alt ? ` <span class="sub">≈ ${fmt(alt.qty)} ${alt.unit}</span>` : ""}</div>
+    ${written ? `<div class="sub rs-written" title="The quantity as written on the document">written: ${esc(written)}</div>` : ""}
     <div class="sub">${docs.map(esc).join(", ")}</div>`;
 }
 function reconcileCard(r, d) {
@@ -823,8 +824,8 @@ function reconcileCard(r, d) {
     <div class="tbl-wrap"><table class="tbl recon"><thead><tr><th>PO item</th><th>Supplier invoice</th><th>Deli note</th><th>Description</th><th>Quantity</th><th>PO balance</th></tr></thead><tbody>
     ${r.reconcile.map((x, i) => `<tr class="${x.status === "fail" ? "unusual" : ""}" style="--i:${i}">
       <td><div class="strong">${esc(x.description)}</div><div class="sub">${esc(x.sap_code || "")}${x.pack ? ` · ${fmt(x.pack)} pcs/ctn` : ""}</div></td>
-      <td>${reconSide(x.invoice_desc, x.invoice_qty, x.invoice_alt, x.unit, x.invoices)}</td>
-      <td>${reconSide(x.deli_desc, x.deli_qty, x.deli_alt, x.unit, x.deli_notes)}</td>
+      <td>${reconSide(x.invoice_desc, x.invoice_qty, x.invoice_alt, x.unit, x.invoices, x.invoice_written)}</td>
+      <td>${reconSide(x.deli_desc, x.deli_qty, x.deli_alt, x.unit, x.deli_notes, x.deli_written)}</td>
       <td>${x.desc_state ? badge(x.desc_status, x.desc_state) : '<span class="sub">–</span>'}</td>
       <td>${badge(x.status, RECON_LABEL[x.state])}<div class="sub recon-note">${esc(x.note)}</div></td>
       <td>${x.counted ? '<span class="ded yes">✓ Deducted</span>' : '<span class="ded no">✕ Not deducted</span>'}</td></tr>`).join("")}

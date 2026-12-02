@@ -288,7 +288,7 @@ def message_page(title: str, message: str, status: int = 400, retry: bool = True
 var l=m==="light"||(m==="system"&&matchMedia("(prefers-color-scheme: light)").matches);
 document.documentElement.setAttribute("data-theme",l?"light":"dark")}})();</script>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=13"></head><body>
+<link rel="stylesheet" href="/static/app.css?v=14"></head><body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div><div class="gridlines" aria-hidden="true"></div>
 <main class="signin-msg"><section class="glass card">
 <div class="brand"><div class="logo"><span></span></div><div><h1>Local Order <em>Verification</em></h1>
