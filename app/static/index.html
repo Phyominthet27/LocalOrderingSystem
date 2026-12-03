@@ -17,7 +17,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=15">
+<link rel="stylesheet" href="/static/app.css?v=17">
 </head>
 <body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -49,13 +49,25 @@
     <span class="t-ink"></span>
   </div>
   <div class="ai-chip" id="ai-chip"><span class="pulse"></span><span id="ai-text">Connecting…</span></div>
-  <!-- who is signed in through the Access Portal (only on the server) -->
-  <div class="user-chip hidden" id="user-chip">
-    <span class="avatar" id="user-initials" aria-hidden="true"></span>
-    <span class="user-name" id="user-name"></span>
-    <button class="icon-btn signout" id="btn-signout" title="Sign out (also signs you out of the Access Portal)" aria-label="Sign out">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></svg>
+  <!-- who is signed in through the Access Portal (only on the server): hover or click for details + Sign out -->
+  <div class="profile hidden" id="profile">
+    <button class="profile-btn" id="profile-btn" aria-haspopup="true" aria-expanded="false" aria-controls="profile-card">
+      <span class="avatar" id="user-initials" aria-hidden="true"></span>
+      <span class="user-name" id="user-name"></span>
+      <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
     </button>
+    <div class="profile-card" id="profile-card" role="group" aria-label="Signed-in user">
+      <div class="pc-head">
+        <span class="avatar lg" id="pc-initials" aria-hidden="true"></span>
+        <div class="pc-who"><b id="pc-name"></b><span id="pc-sub"></span></div>
+      </div>
+      <dl class="pc-info" id="pc-info"></dl>
+      <button class="pc-logout" id="btn-signout">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></svg>
+        Sign out
+      </button>
+      <p class="pc-note">Signs you out of the Access Portal too</p>
+    </div>
   </div>
 </header>
 
@@ -284,6 +296,6 @@
   </div>
 </div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=15"></script>
+<script src="/static/app.js?v=17"></script>
 </body>
 </html>

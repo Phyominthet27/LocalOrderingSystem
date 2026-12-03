@@ -235,10 +235,35 @@ h3.sec small { color: var(--dim); font-weight: 500; font-size: 12px; }
 
 /* ---------- setup ---------- */
 /* ---------- signed-in user (Access Portal) and the sign-in message page ---------- */
-.user-chip { display: flex; align-items: center; gap: 8px; padding: 3px 3px 3px 4px; border-radius: 999px; border: 1px solid var(--stroke); background: var(--fill-2); font-size: 12px; font-weight: 600; color: var(--ink); max-width: 240px; }
-.user-chip .avatar { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; flex-shrink: 0; background: var(--grad); background-size: 200% 200%; color: #fff; font-size: 10px; font-weight: 800; letter-spacing: .02em; }
-.user-chip .user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.user-chip .signout { width: 28px; height: 28px; border-radius: 50%; flex-shrink: 0; }
+/* profile button (avatar + name) and its card: opens on hover, click/tap or keyboard focus */
+.profile { position: relative; }
+.profile-btn { display: flex; align-items: center; gap: 9px; padding: 4px 12px 4px 4px; border-radius: 999px; border: 1px solid var(--stroke); background: var(--fill-2); color: var(--ink); font: 600 13px var(--font); cursor: pointer; transition: border-color .2s, background .2s, box-shadow .2s; }
+.profile-btn:hover, .profile.open .profile-btn, .profile-btn:focus-visible { border-color: var(--c2); background: var(--fill-3); box-shadow: 0 0 0 4px rgba(139, 92, 246, .14); outline: none; }
+.profile-btn .user-name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-btn .chev { color: var(--dim); transition: transform .35s var(--spring), color .2s; }
+.profile:hover .chev, .profile.open .chev { transform: rotate(180deg); color: var(--ink); }
+.avatar { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; flex-shrink: 0; background: var(--grad); background-size: 200% 200%; animation: gradShift 6s ease infinite; color: #fff; font-size: 11px; font-weight: 800; letter-spacing: .02em; box-shadow: 0 4px 14px -4px rgba(139, 92, 246, .8); }
+.avatar.lg { width: 48px; height: 48px; font-size: 17px; }
+.profile-card { position: absolute; right: 0; top: calc(100% + 12px); z-index: 60; width: 310px; padding: 18px; border-radius: 18px; border: 1px solid var(--stroke-hi); background: var(--toast-bg); backdrop-filter: blur(24px) saturate(160%); box-shadow: 0 30px 70px -24px rgba(0, 0, 0, .6), 0 0 0 1px rgba(139, 92, 246, .08);
+  opacity: 0; visibility: hidden; transform: translateY(-8px) scale(.97); transform-origin: top right; transition: opacity .2s ease, transform .3s var(--spring), visibility .2s; }
+.profile-card::before { content: ""; position: absolute; left: 0; right: 0; top: -14px; height: 14px; } /* bridge: keeps it open while the cursor moves down */
+.profile:hover .profile-card, .profile:focus-within .profile-card, .profile.open .profile-card { opacity: 1; visibility: visible; transform: none; }
+.pc-head { display: flex; align-items: center; gap: 13px; padding-bottom: 14px; border-bottom: 1px solid var(--stroke); }
+.pc-who { min-width: 0; }
+.pc-who b { display: block; font-size: 15px; font-weight: 800; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-who span { display: block; font-size: 11px; color: var(--dim); letter-spacing: .06em; text-transform: uppercase; margin-top: 2px; }
+.pc-info { display: grid; grid-template-columns: 1fr; gap: 10px; margin: 14px 0 16px; } /* not the page's 2-column dl */
+.pc-info div { display: grid; grid-template-columns: 96px 1fr; gap: 10px; align-items: baseline; font-size: 13px; }
+.pc-info dt { color: var(--dim); font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.pc-info dd { margin: 0; color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+.role-pill { display: inline-block; margin: 0 4px 3px 0; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; color: var(--c2); background: rgba(139, 92, 246, .14); border: 1px solid rgba(139, 92, 246, .3); }
+.pc-logout { width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 11px 14px; border-radius: 12px; border: 1px solid rgba(251, 113, 133, .4); background: rgba(251, 113, 133, .1); color: var(--fail-ink-2); font: 700 13px var(--font); cursor: pointer; transition: background .2s, transform .25s var(--spring), box-shadow .2s; }
+.pc-logout:hover, .pc-logout:focus-visible { background: rgba(251, 113, 133, .18); transform: translateY(-1px); box-shadow: 0 10px 24px -12px rgba(251, 113, 133, .8); outline: none; }
+.pc-note { margin: 9px 0 0; text-align: center; font-size: 11px; color: var(--dim); }
+/* keep the header on one line: smaller chips on narrower screens */
+@media (max-width: 1760px) { .ai-chip #ai-text { display: none; } .ai-chip { padding: 9px; } .profile-btn .user-name { max-width: 110px; } }
+@media (max-width: 1240px) { .profile-btn .user-name, .profile-btn .chev { display: none; } .profile-btn { padding: 4px; } }
+@media (max-width: 760px) { .profile-card { width: min(310px, calc(100vw - 28px)); } }
 body.lacks-history-delete [data-del], body.lacks-masterdata-upload #drop-master { display: none !important; }
 main.signin-msg { max-width: none; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
 .signin-msg .card { width: 100%; max-width: 440px; margin: 0; padding: 30px 28px; }

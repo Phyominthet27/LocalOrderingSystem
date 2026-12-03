@@ -186,7 +186,7 @@ async def _user_from(tokens: dict, nonce: Optional[str] = None) -> tuple:
         raise SignInError("You have no role in Local Order Verification.")
     username = access.get("preferred_username") or access["sub"]
     user = {"sub": str(access["sub"]), "username": username, "name": access.get("name") or username,
-            "email": access.get("email") or "", "roles": roles,
+            "email": access.get("email") or "", "employee_no": access.get("employee_no") or "", "roles": roles,
             "permissions": [str(p) for p in access.get("permissions") or []]}
     expires_in = float(tokens.get("expires_in") or 900)
     return user, min(float(access["exp"]), time.time() + expires_in) - 30   # refresh a little early
@@ -288,7 +288,7 @@ def message_page(title: str, message: str, status: int = 400, retry: bool = True
 var l=m==="light"||(m==="system"&&matchMedia("(prefers-color-scheme: light)").matches);
 document.documentElement.setAttribute("data-theme",l?"light":"dark")}})();</script>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=15"></head><body>
+<link rel="stylesheet" href="/static/app.css?v=17"></head><body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div><div class="gridlines" aria-hidden="true"></div>
 <main class="signin-msg"><section class="glass card">
 <div class="brand"><div class="logo"><span></span></div><div><h1>Local Order <em>Verification</em></h1>

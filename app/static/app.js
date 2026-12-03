@@ -273,7 +273,9 @@ async function loadStatus() {
     const chip = $("#ai-chip");
     chip.className = "ai-chip " + (s.mock ? "demo" : s.api_key_set ? "on" : "off");
     $("#ai-text").textContent = s.mock ? "Demo mode" : s.api_key_set ? "AI online" : "AI not connected";
-    chip.title = s.mock ? "Sample data - no AI calls" : `Model: ${s.model}`;
+    // the text is hidden on narrower screens, so the tooltip says it too
+    chip.title = s.mock ? "Demo mode - sample data, no AI calls" : `${$("#ai-text").textContent} · Model: ${s.model}`;
+    chip.setAttribute("aria-label", chip.title);
     setMasterChip(s.master);
   } catch { $("#ai-text").textContent = "Server offline"; }
 }
@@ -291,13 +293,31 @@ $("#md-chip").addEventListener("click", () => showView("master"));
 
 // Signed in through the Access Portal (server only): name in the header + Sign out
 function setUser(user) {
-  $("#user-chip").classList.toggle("hidden", !user);
+  $("#profile").classList.toggle("hidden", !user);
   if (!user) return;
   const name = user.name || user.username;
+  const initials = name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
   $("#user-name").textContent = name;
-  $("#user-initials").textContent = name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
-  $("#user-chip").title = [name, user.email, user.roles?.length ? `Role: ${user.roles.join(", ")}` : ""].filter(Boolean).join("\n");
+  $("#user-initials").textContent = $("#pc-initials").textContent = initials;
+  $("#pc-name").textContent = name;
+  $("#pc-sub").textContent = "Company Access Portal";
+  const row = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+  const roles = (user.roles || []).map((r) => `<span class="role-pill">${esc(r)}</span>`).join("");
+  $("#pc-info").innerHTML =
+    row("Username", esc(user.username || "–")) +
+    row("Email", user.email ? esc(user.email) : '<span class="sub">none</span>') +
+    (user.employee_no ? row("Employee No.", esc(user.employee_no)) : "") +
+    row("Role", roles || '<span class="sub">–</span>');
 }
+// Profile card: opens on hover (CSS), on click / tap, and with the keyboard; Escape or a click outside closes it
+const profile = $("#profile");
+function setProfileOpen(open) {
+  profile.classList.toggle("open", open);
+  $("#profile-btn").setAttribute("aria-expanded", String(open));
+}
+$("#profile-btn").addEventListener("click", (e) => { e.stopPropagation(); setProfileOpen(!profile.classList.contains("open")); });
+document.addEventListener("click", (e) => { if (!profile.contains(e.target)) setProfileOpen(false); });
+profile.addEventListener("keydown", (e) => { if (e.key === "Escape") { setProfileOpen(false); $("#profile-btn").focus(); } });
 // Hide buttons the user's Access Portal roles don't allow (only a convenience: the server checks every action)
 function applyPermissions(perms) {
   ["checks.run", "history.view", "history.delete", "masterdata.view", "masterdata.upload"].forEach((p) =>

@@ -158,7 +158,8 @@ def status(request: Request):
     return {"mock": mock, "api_key_set": mock or bool(os.environ.get("ANTHROPIC_API_KEY", "").startswith("sk-ant-")),
             "model": config.CLAUDE_MODEL, "unusual_price_pct": config.UNUSUAL_PRICE_PCT, "master": db.master_meta(),
             "sign_in": sso.enabled(), "can_set_key": not sso.enabled(), "permissions": user_permissions(request),
-            "user": {k: user[k] for k in ("name", "username", "email", "roles")} if user else None}
+            "user": {k: user.get(k) or ([] if k == "roles" else "")
+                     for k in ("name", "username", "email", "employee_no", "roles")} if user else None}
 
 
 class _KeyBody(BaseModel):

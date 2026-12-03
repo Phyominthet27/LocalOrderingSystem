@@ -705,7 +705,8 @@ def test_portal_sign_in(monkeypatch, tmp_path):
     assert 'id="view-invoice"' in c.get("/").text
     s = c.get("/api/status").json()
     assert s["sign_in"] is True and s["can_set_key"] is False
-    assert s["user"] == {"name": "Aye Aye", "username": "aye", "email": "aye@pahtama.com", "roles": ["user"]}
+    assert s["user"] == {"name": "Aye Aye", "username": "aye", "email": "aye@pahtama.com", "employee_no": "",
+                         "roles": ["user"]}
     # the API key can't be changed from a browser on the server
     assert c.post("/api/settings/api-key", json={"api_key": "sk-ant-" + "x" * 30}).status_code == 403
     # the server PC itself has to sign in too
