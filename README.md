@@ -57,12 +57,15 @@ shown with a **red remark** and counted as "Unusual prices". Prices are compared
 
 ### Delivery Check (modules 5 and 7)
 Upload the PO (or pick a PO already saved in History), the **supplier invoice** and the **deli note** of a delivery.
-1. **Invoice ⇄ deli note**: for every item both documents must show the same product and the same quantity
-   (converted with pieces per carton when one is in PCS and the other in CTN). Results: Agree / Qty differs /
-   Not on invoice / Not on deli note.
-2. **Deduct from the PO**: only the items on which both documents agree are deducted. An item that differs is shown
-   in red and **not deducted** until a corrected invoice or deli note is checked (re-checking the same deli note
-   number replaces the earlier record).
+1. **Invoice ⇄ deli note**: for every item the product and the quantity are compared (converted with pieces per
+   carton when one is in PCS and the other in CTN). A quantity printed **without a unit** is read as PCS or CTN from
+   evidence: its price is the PO price per PCS/CTN, it equals the other document, the master data's
+   "UOM in Deli Note/Invoice", or the other reading would be far more than ordered; the document's other lines
+   without a unit then follow the same unit. Results: Agree / Qty differs / Not on invoice / Not on deli note.
+2. **Deduct from the PO**: the **deli note quantity** (what arrived) is deducted, also when the invoice differs -
+   suppliers deliver part of an order at a time. A difference is shown in amber with what to follow up
+   (e.g. "50 CTN invoiced but not delivered yet", or "ask the supplier for a corrected invoice"). Only a deli note
+   quantity that can't be read is not deducted. Re-checking the same deli note number replaces the earlier record.
 3. **Next delivery**: "+ Add next delivery" opens the same PO from History; its progress so far is shown, and each
    new delivery is deducted from the remaining balance until the PO reaches 100%.
 

@@ -216,7 +216,7 @@ def test_delivery_progress_multiple_files_and_history():
 
 # ---------------------------------------------------------------- delivery check: invoice vs deli note, then PO
 
-def test_delivery_check_invoice_and_deli_note_must_agree_before_deducting():
+def test_delivery_check_deducts_the_deli_note_even_when_the_invoice_differs():
     client = TestClient(app, client=LOCAL)
     for h in client.get("/api/history?kind=delivery").json():  # start this PO from zero deliveries
         client.delete(f"/api/history/{h['id']}")
@@ -234,18 +234,19 @@ def test_delivery_check_invoice_and_deli_note_must_agree_before_deducting():
     assert bbq["delivered"] == 3600 and seaweed["delivered"] == 1200 and corn["state"] == "open"
     first_progress = rep["progress"]
 
-    # Delivery 2: invoice says 1,000 pcs seaweed, deli note 1,200 -> seaweed NOT deducted, BBQ is
+    # Delivery 2: invoice says 1,000 pcs seaweed, deli note 1,200 -> the delivered 1,200 is still deducted (warning)
     r = client.post("/api/delivery-check", data={"po_check_id": str(po_id), "include_history": "true"},
                     files=[("invoice_files", ("Invoice for DO-202 short.pdf", b"%PDF-i2")),
                            ("do_files", ("DO-202.pdf", b"%PDF-d2"))])
     rep2 = r.json()["report"]
     sw = next(x for x in rep2["reconcile"] if x["po_index"] == 1)
-    assert sw["state"] == "mismatch" and sw["status"] == "fail" and not sw["counted"]
+    assert sw["state"] == "mismatch" and sw["status"] == "warn" and sw["counted"]
     assert sw["invoice_qty"] == 1000 and sw["deli_qty"] == 1200
+    assert "ask the supplier for a corrected invoice" in sw["note"]
     bbq2, sw2, _ = rep2["items"]
     assert bbq2["delivered"] == 6600 and bbq2["state"] == "complete"      # 60 + 50 ctn: previous + this delivery
-    assert sw2["delivered"] == 1200                                       # only delivery 1 counted
-    assert rep2["headline"] == "Invoice and deli note do not agree" and rep2["overall"] == "fail"
+    assert sw2["delivered"] == 2400                                       # 1,200 + 1,200 delivered
+    assert rep2["headline"] == "Invoice and deli note do not agree" and rep2["overall"] == "warn"
     assert rep2["progress"] > first_progress
 
     # The PO balance is available before the next delivery
@@ -253,7 +254,7 @@ def test_delivery_check_invoice_and_deli_note_must_agree_before_deducting():
     assert st["deliveries"] == 2 and st["progress"] == rep2["progress"]
 
 
-def test_delivery_check_deli_note_without_invoice_line_is_not_deducted():
+def test_delivery_check_deli_note_without_invoice_line_is_still_deducted():
     from app.delivery import build_report
     from app.schemas import Invoice
     po = asyncio.run(mock_ai.extract_po(""))
@@ -264,8 +265,8 @@ def test_delivery_check_deli_note_without_invoice_line_is_not_deducted():
     inv_m = asyncio.run(mock_ai.match_lines(po, Invoice(lines=inv.lines)))
     rep = build_report(po, [do], [do_m], [], invoices=[inv], inv_matches=inv_m)
     sw = next(x for x in rep["reconcile"] if x["po_index"] == 1)
-    assert sw["state"] == "no_invoice" and not sw["counted"]
-    assert rep["items"][1]["delivered"] == 0 and rep["items"][0]["delivered"] == 3600
+    assert sw["state"] == "no_invoice" and sw["status"] == "warn" and sw["counted"]
+    assert rep["items"][1]["delivered"] == 1200 and rep["items"][0]["delivered"] == 3600
 
 
 def _fish_paste_delivery(po_qty, po_uom, inv_qty, inv_uom, deli, pack=100):
@@ -318,11 +319,12 @@ def test_delivery_still_differs_after_pcsperctn_is_not_deducted():
     # Fish sauce: invoice 32,500 vs deli notes 150 + 125 CTN = 275 CTN (27,500 PCS): not the same in any unit
     rep = _fish_paste_delivery(500, "CTN", 32500, None, [(150, "CTN"), (125, "CTN")])
     x = rep["reconcile"][0]
-    assert x["state"] == "mismatch" and not x["counted"] and rep["items"][0]["delivered"] == 0
+    assert x["state"] == "mismatch" and x["status"] == "warn" and x["counted"]
+    assert rep["items"][0]["delivered"] == 275                          # partial delivery: what arrived is deducted
     # as CTN the invoice would be 32,500 CTN, far more than the 500 ordered: so it is 32,500 PCS = 325 CTN
     assert x["invoice_written"] == "32,500, no unit printed: read as PCS (as CTN it would be far more than ordered)"
-    assert ("Invoice 325 CTN (32,500 PCS) vs deli note 275 CTN (27,500 PCS): difference 50 CTN (5,000 PCS)"
-            in x["note"])
+    assert ("Invoice 325 CTN (32,500 PCS) vs deli note 275 CTN (27,500 PCS): 50 CTN (5,000 PCS) invoiced but not "
+            "delivered yet (partial delivery) - the delivered 275 CTN (27,500 PCS) is deducted from the PO" in x["note"])
 
 
 def test_delivery_unit_without_unit_applies_to_the_whole_invoice():
@@ -349,8 +351,8 @@ def test_delivery_unit_without_unit_applies_to_the_whole_invoice():
     assert marine["invoice_written"] == "20,500, no unit printed: read as PCS (same invoice: its other lines are in PCS)"
     assert "On the invoice (205 CTN (20,500 PCS))" in marine["note"]
     assert sauce["state"] == "mismatch" and sauce["invoice_qty"] == 325 and sauce["deli_qty"] == 275
-    assert "difference 50 CTN (5,000 PCS)" in sauce["note"]
-    assert [i["delivered"] for i in rep["items"]] == [170, 0, 0]
+    assert "50 CTN (5,000 PCS) invoiced but not delivered yet" in sauce["note"] and sauce["counted"]
+    assert [i["delivered"] for i in rep["items"]] == [170, 0, 275]
 
 
 def test_delivery_invoice_price_decides_the_unit():
@@ -363,6 +365,14 @@ def test_delivery_invoice_price_decides_the_unit():
                        inv_matches=[LineMatch(invoice_index=0, po_index=0, description_status="same", reason="")])
     x = rep["reconcile"][0]
     assert x["invoice_qty"] == 205 and "its price is the PO price per PCS" in x["invoice_written"]
+
+
+def test_delivery_more_delivered_than_invoiced_is_deducted_with_a_warning():
+    rep = _fish_paste_delivery(500, "CTN", 250, "CTN", [(300, "CTN")])
+    x = rep["reconcile"][0]
+    assert x["state"] == "mismatch" and x["status"] == "warn" and x["counted"]
+    assert "Deli note 300 CTN (30,000 PCS) is 50 CTN (5,000 PCS) more than the invoice 250 CTN" in x["note"]
+    assert "ask the supplier for a corrected invoice" in x["note"] and rep["items"][0]["delivered"] == 300
 
 
 def test_delivery_pcsperctn_of_one_never_converts():

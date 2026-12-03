@@ -17,7 +17,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=14">
+<link rel="stylesheet" href="/static/app.css?v=15">
 </head>
 <body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -158,11 +158,11 @@
     <div class="review-bar hidden" id="del-review"></div>
     <div class="hero-title upload-only">
       <h2>Delivery <span class="grad">check</span></h2>
-      <p>First the supplier invoice and the deli note must agree on every item. Then the agreed quantities are deducted from the purchase order, so the progress grows with every delivery until the PO reaches 100%.</p>
+      <p>First the supplier invoice and the deli note are compared on every item. Then the delivered quantities (deli note) are deducted from the purchase order, also for a partial delivery, so the progress grows with every delivery until the PO reaches 100%.</p>
     </div>
     <ol class="flow upload-only reveal" aria-label="How the delivery check works">
-      <li style="--i:0"><b>1</b><span><strong>Invoice <i>⇄</i> Deli note</strong><small>description &amp; quantity must agree</small></span></li>
-      <li style="--i:1"><b>2</b><span><strong>Deduct from PO</strong><small>only the agreed quantities</small></span></li>
+      <li style="--i:0"><b>1</b><span><strong>Invoice <i>⇄</i> Deli note</strong><small>description &amp; quantity compared</small></span></li>
+      <li style="--i:1"><b>2</b><span><strong>Deduct from PO</strong><small>the delivered quantity</small></span></li>
       <li style="--i:2"><b>3</b><span><strong>Next delivery</strong><small>until the PO reaches 100%</small></span></li>
     </ol>
     <div class="glass card upload-only reveal">
@@ -284,6 +284,6 @@
   </div>
 </div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=14"></script>
+<script src="/static/app.js?v=15"></script>
 </body>
 </html>

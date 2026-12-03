@@ -1,7 +1,8 @@
 """Delivery check (modules 5 and 7).
 
-Step 1: the supplier invoice and the deli note (delivery order) must agree, item by item.
-Step 2: the agreed quantities are deducted from the PO. For each PO item: ordered qty, each delivery
+Step 1: the supplier invoice and the deli note (delivery order) are compared, item by item.
+Step 2: the delivered (deli note) quantities are deducted from the PO, also when the invoice differs - suppliers
+deliver part of an order at a time; a difference is shown as a warning. For each PO item: ordered qty, each delivery
 (uploaded now + saved earlier for the same PO), cumulative delivered, remaining balance and progress %.
 Quantities are compared in the PO line's unit (PCS or CTN); the other unit is converted with pieces per carton.
 """
@@ -187,7 +188,8 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
     """Delivery check.
 
     Step 1: supplier invoice(s) vs deli note(s), item by item (description and quantity).
-    Step 2: only quantities on which BOTH documents agree are deducted from the PO balance, together with
+    Step 2: the deli note quantities (what arrived) are deducted from the PO balance, also when the invoice
+    differs (partial delivery) - the difference stays a warning - together with
     deliveries saved earlier for the same PO.
 
     `packs`: pieces per carton per PO line from the master data (PcsPerCtn); packing size is the fallback.
@@ -227,7 +229,7 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
     for r in previous_rows:
         previous_by_do.setdefault(db._norm_do(r["do_no"]), r)
 
-    # ---- deli notes: lines matched to PO items (deducted later, once the invoice agrees)
+    # ---- deli notes: lines matched to PO items (deducted in step 2)
     for d_idx, (do, do_matches) in enumerate(zip(dos, matches)):
         do_id = do.do_no or do.source_file or f"DO {d_idx + 1}"
         norm = _alnum(do_id)
@@ -363,16 +365,24 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                     return [(_num(_convert(raw, uu, u, pack)), uu) for uu in (u, other_u)]
                 return [(q, None)]
 
+            # The deli note is what physically arrived: its quantity is deducted from the PO even when the invoice
+            # differs (suppliers deliver part of an order at a time). A difference is a warning to follow up.
             if not ils:
-                state, status = "no_invoice", "fail"
-                note = (f"On the deli note ({said(dq, deli_unitless, r_deli)}) but not on the supplier invoice "
-                        f"- not deducted")
+                state, status = "no_invoice", "warn"
+                note = (f"On the deli note ({said(dq, deli_unitless, r_deli)}) but not on the supplier invoice - "
+                        f"the delivered quantity is deducted from the PO; ask the supplier to invoice it")
+                counted.add(p)
             elif not dls:
                 state, status = "no_deli", "fail"
                 note = f"On the invoice ({said(iq, inv_unitless, r_inv)}) but not on any deli note - nothing delivered"
-            elif dq is None or iq is None:
+            elif dq is None:
                 state, status = "unknown", "warn"
-                note = "Quantity could not be read on both documents - not deducted, check manually"
+                note = "The delivered quantity could not be read on the deli note - not deducted, check manually"
+            elif iq is None:
+                state, status = "unknown", "warn"
+                note = (f"The invoice quantity could not be read - the delivered {_both_units(dq, u, pack)} is "
+                        f"deducted from the PO, check the invoice")
+                counted.add(p)
             elif abs(dq - iq) <= 1e-4:
                 state, status = "match", "pass"
                 note = f"Invoice and deli note agree: {_both_units(dq, u, pack)} - deducted from the PO"
@@ -421,18 +431,25 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                             f"deducted from the PO")
                     counted.add(p)
                 else:
-                    state, status = "mismatch", "fail"
+                    # Different quantities: the delivered (deli note) quantity is still deducted - a partial
+                    # delivery is normal - and the difference is shown so the invoice can be followed up.
+                    state, status = "mismatch", "warn"
+                    counted.add(p)
                     also = (f", also when converted at {_fmt_num(pack)} pcs/ctn ({it['pack_src']})"
                             if pack and pack > 1 else "")
+                    deducted = f"the delivered {_both_units(dq, u, pack)} is deducted from the PO"
+                    diff = _both_units(_num(abs(iq - dq)), u, pack)
                     if inv_unitless or deli_unitless:
                         # a quantity without a unit has no single "difference": it was tried as PCS and as CTN
                         note = (f"Invoice {said(iq, inv_unitless, r_inv)} vs deli note "
                                 f"{said(dq, deli_unitless, r_deli)}: not the same as PCS or as CTN{also} - "
-                                f"not deducted until they agree")
-                    else:
+                                f"{deducted}; check the invoice")
+                    elif iq > dq:
                         note = (f"Invoice {_both_units(iq, u, pack)} vs deli note {_both_units(dq, u, pack)}: "
-                                f"difference {_both_units(_num(abs(iq - dq)), u, pack)} - not deducted "
-                                f"until they agree")
+                                f"{diff} invoiced but not delivered yet (partial delivery) - {deducted}")
+                    else:
+                        note = (f"Deli note {_both_units(dq, u, pack)} is {diff} more than the invoice "
+                                f"{_both_units(iq, u, pack)} - {deducted}; ask the supplier for a corrected invoice")
             sim = max((similarity(a["line"].description, b["line"].description) for a in ils for b in dls), default=None)
             if sim is None:
                 desc_state, desc_status = None, None
@@ -455,7 +472,7 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
     else:
         counted = {x["pidx"] for x in do_lines}  # old flow: deli note quantities count directly
 
-    # ---- step 2: deduct the agreed quantities from the PO
+    # ---- step 2: deduct the delivered (deli note) quantities from the PO
     for x in do_lines:
         if x["pidx"] not in counted:
             continue
@@ -470,7 +487,8 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
     for rep in do_reports:
         if not rep["skipped"] and use_invoices and invoices and rep["matched"] > rep["counted"]:
             rep["checks"].append(_check("Not deducted", "warn",
-                                        f"{rep['matched'] - rep['counted']} line(s) not deducted - the invoice does not agree"))
+                                        f"{rep['matched'] - rep['counted']} line(s) not deducted - "
+                                        f"the delivered quantity could not be read"))
         rep.setdefault("status", None)
         if not rep["skipped"]:
             rep["status"] = _worst([c["status"] for c in rep["checks"]])

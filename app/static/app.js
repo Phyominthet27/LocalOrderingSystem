@@ -686,8 +686,9 @@ $("#btn-gen").addEventListener("click", async () => {
 });
 
 /* ================================================================ DELIVERY CHECK */
-// Step 1: supplier invoice vs deli note, item by item. Step 2: only the agreed quantities are deducted
-// from the PO. Step 3: the next delivery continues from the remaining balance until the PO reaches 100%.
+// Step 1: supplier invoice vs deli note, item by item. Step 2: the delivered (deli note) quantities are deducted
+// from the PO, also when the invoice differs (partial delivery). Step 3: the next delivery continues from the
+// remaining balance until the PO reaches 100%.
 const dl = { mode: "upload", po: null, dos: [], invoices: [], data: null };
 $$("#po-mode button").forEach((b) => b.addEventListener("click", () => setPoMode(b.dataset.mode)));
 function setPoMode(m) {
@@ -770,7 +771,7 @@ $("#btn-track").addEventListener("click", async () => {
     `Reading the supplier invoice${dl.invoices.length > 1 ? "s" : ""}`,
     `Reading the deli note${dl.dos.length > 1 ? "s" : ""}`,
     "Step 1: invoice vs deli note, item by item",
-    "Step 2: deducting agreed quantities from the PO",
+    "Step 2: deducting the delivered quantities from the PO",
   ]);
   try {
     const data = await api.form("/api/delivery-check", fd);
@@ -778,7 +779,7 @@ $("#btn-track").addEventListener("click", async () => {
     renderDelivery(data);
     toast(`Delivery check #${data.check_id} saved to history`, "pass");
     const differ = data.report.reconcile_summary?.differ;
-    if (differ) toast(`${differ} item(s): invoice and deli note do not agree - not deducted from the PO`, "fail", 8000);
+    if (differ) toast(`${differ} item(s): invoice and deli note differ - delivered quantities deducted, check the invoice`, "warn", 8000);
     if (data.report.states.over) toast(`${data.report.states.over} item(s) over-delivered`, "fail", 7000);
     refreshHistCount();
   } catch (e) {
@@ -819,7 +820,7 @@ function reconcileCard(r, d) {
   const s = r.reconcile_summary;
   return `<div class="glass card reveal ${s.differ ? "alarm-card" : ""}" style="--d:${d}">
     <h3 class="sec"><span class="step-no">1</span>Supplier invoice <span class="vs">⇄</span> Deli note <small>${s.match} of ${s.items} items agree</small>
-      <span class="grow"></span>${s.differ ? `<span class="badge fail pulse">${s.differ} differ</span>` : badge("pass", "all agree")}</h3>
+      <span class="grow"></span>${s.differ ? `<span class="badge warn pulse">${s.differ} differ</span>` : badge("pass", "all agree")}</h3>
     ${r.header_checks?.length ? checksHtml(r.header_checks) : ""}
     <div class="tbl-wrap"><table class="tbl recon"><thead><tr><th>PO item</th><th>Supplier invoice</th><th>Deli note</th><th>Description</th><th>Quantity</th><th>PO balance</th></tr></thead><tbody>
     ${r.reconcile.map((x, i) => `<tr class="${x.status === "fail" ? "unusual" : ""}" style="--i:${i}">
@@ -828,7 +829,7 @@ function reconcileCard(r, d) {
       <td>${reconSide(x.deli_desc, x.deli_qty, x.deli_alt, x.unit, x.deli_notes, x.deli_written)}</td>
       <td>${x.desc_state ? badge(x.desc_status, x.desc_state) : '<span class="sub">–</span>'}</td>
       <td>${badge(x.status, RECON_LABEL[x.state])}<div class="sub recon-note">${esc(x.note)}</div></td>
-      <td>${x.counted ? '<span class="ded yes">✓ Deducted</span>' : '<span class="ded no">✕ Not deducted</span>'}</td></tr>`).join("")}
+      <td>${x.counted ? `<span class="ded yes">✓ Deducted</span>${x.deli_qty != null ? `<div class="sub">${fmt(x.deli_qty)} ${esc(x.unit)} delivered</div>` : ""}` : '<span class="ded no">✕ Not deducted</span>'}</td></tr>`).join("")}
     </tbody></table></div></div>`;
 }
 
@@ -916,10 +917,10 @@ function renderDelivery(data, review = null) {
           ${r.totals ? `<div class="totals"><span>Ordered <b>${fmt(r.totals.ordered_pcs)}</b> pcs</span><span>Delivered <b>${fmt(r.totals.delivered_pcs)}</b> pcs</span><span>Remaining <b>${fmt(r.totals.remaining_pcs)}</b> pcs</span></div>` : ""}
         </div>
       </div>
-      <div class="stats">${stat("PO items", r.items.length, "", 0)}${stat("Completed", st.complete, "pass", 1)}${stat("In progress", st.partial, "info", 2)}${stat("Not delivered", st.open, "", 3)}${r.invoice_check ? stat("Invoice ≠ deli note", r.reconcile_summary.differ, r.reconcile_summary.differ ? "fail glow" : "", 4) : stat("Over-delivered", st.over, st.over ? "fail glow" : "", 4)}</div>
+      <div class="stats">${stat("PO items", r.items.length, "", 0)}${stat("Completed", st.complete, "pass", 1)}${stat("In progress", st.partial, "info", 2)}${stat("Not delivered", st.open, "", 3)}${r.invoice_check ? stat("Invoice ≠ deli note", r.reconcile_summary.differ, r.reconcile_summary.differ ? "warn" : "", 4) : stat("Over-delivered", st.over, st.over ? "fail glow" : "", 4)}</div>
     </div>
     ${reconcileCard(r, 1)}
-    <div class="glass card reveal" style="--d:2"><h3 class="sec">${r.invoice_check ? '<span class="step-no">2</span>' : ""}Purchase order balance <small>agreed quantities deducted, including earlier deliveries</small></h3>
+    <div class="glass card reveal" style="--d:2"><h3 class="sec">${r.invoice_check ? '<span class="step-no">2</span>' : ""}Purchase order balance <small>delivered quantities deducted, including earlier deliveries</small></h3>
       <div class="tbl-wrap"><table class="tbl prog"><thead><tr><th>Item</th><th class="num">Ordered</th><th>Deliveries</th><th class="num">Delivered</th><th class="num">Remaining</th><th style="min-width:210px">Progress</th><th>Status</th></tr></thead>
       <tbody>${r.items.map(itemRow).join("")}</tbody></table></div></div>
     ${nextCard(r, 3)}

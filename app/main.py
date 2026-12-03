@@ -290,7 +290,7 @@ async def delivery_check(
     po_check_id: Optional[int] = Form(None),
     include_history: bool = Form(True),
 ):
-    """Step 1: supplier invoice(s) vs deli note(s). Step 2: agreed quantities deducted from the PO balance.
+    """Step 1: supplier invoice(s) vs deli note(s). Step 2: delivered quantities deducted from the PO balance.
 
     Saved to history, so the next delivery for the same PO continues from the remaining balance.
     """
