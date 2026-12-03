@@ -347,8 +347,10 @@ async def delivery_check(
 
     previous = db.previous_deliveries(db.po_key(po.po_no, po.sap_po_no)) if include_history else []
     packs = [master_data.pack_of(master.row(j)) for j in range(len(po.lines))] if master else None
+    # master data "UOM in Deli Note/Invoice": the unit a document uses when it prints none
+    doc_units = [(master.row(j) or {}).get("invoice_uom") for j in range(len(po.lines))] if master else None
     report = delivery.build_report(po, dos, matches, previous, packs, invoices=invoices, inv_matches=inv_matches,
-                                   notices=notices + grouped)
+                                   notices=notices + grouped, doc_units=doc_units)
     save_rows = report.pop("_save_rows")
     summary = {"progress": report["progress"], "items": len(report["items"]), **report["states"],
                "dos": [d["do_no"] for d in report["dos"] if not d["skipped"]],

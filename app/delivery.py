@@ -105,10 +105,85 @@ def _unit_mixup(r_inv: Optional[float], r_deli: Optional[float], pack: Optional[
     return ("PCS", "CTN") if r_inv == big else ("CTN", "PCS")
 
 
+def _price_unit(inv_line, po_line, pack: Optional[float]) -> Optional[str]:
+    """PCS or CTN when the invoice price is the PO price per piece or per carton (2% rounding allowed)."""
+    price = getattr(inv_line, "unit_price", None)
+    if not price or not pack or pack <= 1:
+        return None
+    vals = unit_values(po_line)
+    po_ctn, po_pcs = vals["CTN"]["price"], vals["PCS"]["price"]
+    if po_ctn is None and po_pcs is not None:
+        po_ctn = po_pcs * pack
+    if po_pcs is None and po_ctn is not None:
+        po_pcs = po_ctn / pack
+    near = lambda a, b: b is not None and abs(a - b) <= max(0.01, abs(b) * 0.02)  # noqa: E731
+    if near(price, po_pcs) and not near(price, po_ctn):
+        return "PCS"
+    if near(price, po_ctn) and not near(price, po_pcs):
+        return "CTN"
+    return None
+
+
+def _resolve_units(lines: List[Dict[str, Any]], doc_key: str, doc_name: str, other_name: str,
+                   items: List[Dict[str, Any]], po: PurchaseOrder, doc_units: Optional[List[Optional[str]]],
+                   other_totals: Dict[int, float], use_price: bool) -> None:
+    """Quantities printed without PCS or CTN: decide the unit from evidence, then for the whole document.
+
+    Evidence for a line, strongest first: its price is the PO price per PCS/CTN (invoices); read one way it
+    equals the other document; the master data's "UOM in Deli Note/Invoice"; read the other way it would be far
+    more than ordered. A document writes all its quantities the same way, so lines without evidence take the
+    unit decided for the document's other lines (e.g. invoice "17,000" = 170 CTN matched the deli note as PCS,
+    so its "20,500" is 20,500 PCS = 205 CTN too). Lines are updated in place.
+    """
+    todo = [x for x in lines if x["assumed"] and x["raw"] is not None and items[x["pidx"]]["unit"] in ("PCS", "CTN")
+            and items[x["pidx"]]["pack"] and items[x["pidx"]]["pack"] > 1]
+    if not todo:
+        return
+    per_item = {}
+    for x in lines:
+        per_item[x["pidx"]] = per_item.get(x["pidx"], 0) + 1
+    decided: Dict[int, tuple] = {}
+    for x in todo:
+        p = x["pidx"]
+        it = items[p]
+        cand = {uu: _num(_convert(x["raw"], uu, it["unit"], it["pack"])) for uu in ("PCS", "CTN")}
+        master_unit = _norm_uom(doc_units[p]) if doc_units and p < len(doc_units) else None
+        total = other_totals.get(p)
+        hits = [uu for uu in cand if total is not None and abs(cand[uu] - total) <= 1e-4]
+        fits = [uu for uu in cand if it["ordered"] and cand[uu] <= it["ordered"] * 1.1 + EPS]
+        if use_price and (pu := _price_unit(x["line"], po.lines[p], it["pack"])):
+            decided[id(x)] = (pu, f"its price is the PO price per {pu}")
+        elif per_item[p] == 1 and len(hits) == 1:
+            decided[id(x)] = (hits[0], f"matches the {other_name}")
+        elif master_unit in ("PCS", "CTN"):
+            decided[id(x)] = (master_unit, "master data UOM in Deli Note/Invoice")
+        elif len(fits) == 1:
+            other = "CTN" if fits[0] == "PCS" else "PCS"
+            decided[id(x)] = (fits[0], f"as {other} it would be far more than ordered")
+    units_by_doc: Dict[str, set] = {}
+    for x in todo:
+        if id(x) in decided:
+            units_by_doc.setdefault(x[doc_key], set()).add(decided[id(x)][0])
+    for x in todo:
+        doc_units_seen = units_by_doc.get(x[doc_key], set())
+        if id(x) not in decided and len(doc_units_seen) == 1:
+            uu = next(iter(doc_units_seen))
+            decided[id(x)] = (uu, f"same {doc_name}: its other lines are in {uu}")
+    for x in todo:
+        if id(x) not in decided:
+            continue
+        uu, reason = decided[id(x)]
+        it = items[x["pidx"]]
+        x["qty"] = _num(_convert(x["raw"], uu, it["unit"], it["pack"]))
+        x["conv"], x["assumed"] = uu != it["unit"], False
+        x["written"] = f"{_fmt_num(x['raw'])}, no unit printed: read as {uu} ({reason})"
+
+
 def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List[LineMatch]],
                  previous_rows: List[Dict[str, Any]], packs: Optional[List[Optional[float]]] = None,
                  invoices: Optional[List[Invoice]] = None, inv_matches: Optional[List[LineMatch]] = None,
-                 notices: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
+                 notices: Optional[List[Dict[str, str]]] = None,
+                 doc_units: Optional[List[Optional[str]]] = None) -> Dict[str, Any]:
     """Delivery check.
 
     Step 1: supplier invoice(s) vs deli note(s), item by item (description and quantity).
@@ -247,6 +322,17 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
             header.append(_check("Supplier invoice", "warn",
                                  "No supplier invoice uploaded - deli note quantities were deducted without the invoice check"))
 
+    # ---- quantities printed without a unit: decide PCS or CTN from evidence, for the whole document
+    def known_totals(lines: List[Dict[str, Any]]) -> Dict[int, float]:
+        out: Dict[int, float] = {}
+        for x in lines:
+            if not x["assumed"] and x["qty"] is not None:
+                out[x["pidx"]] = out.get(x["pidx"], 0) + x["qty"]
+        return out
+    if use_invoices and invoices:
+        _resolve_units(inv_lines, "label", "invoice", "deli note", items, po, doc_units, known_totals(do_lines), True)
+    _resolve_units(do_lines, "do_no", "deli note", "invoice", items, po, doc_units, known_totals(inv_lines), False)
+
     # ---- step 1: invoice vs deli note, per PO item
     reconcile: List[Dict[str, Any]] = []
     if use_invoices and invoices:
@@ -345,7 +431,7 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                                 f"not deducted until they agree")
                     else:
                         note = (f"Invoice {_both_units(iq, u, pack)} vs deli note {_both_units(dq, u, pack)}: "
-                                f"difference {_both_units(_num(abs(iq - dq)), u, pack)}{also} - not deducted "
+                                f"difference {_both_units(_num(abs(iq - dq)), u, pack)} - not deducted "
                                 f"until they agree")
             sim = max((similarity(a["line"].description, b["line"].description) for a in ils for b in dls), default=None)
             if sim is None:
