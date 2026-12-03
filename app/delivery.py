@@ -200,7 +200,7 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                                      f"{dl.description}: AI was not confident reading this line"))
             rep["matched"] += 1
             do_lines.append({"rep": rep, "do_no": do_id, "do_date": do.do_date, "pidx": pidx, "qty": q, "conv": conv,
-                             "line": dl, "raw": _raw(dl), "printed": _printed_unit(dl),
+                             "line": dl, "raw": _raw(dl), "printed": _printed_unit(dl), "assumed": assumed,
                              "written": _written(dl, it["unit"])})
         do_reports.append(rep)
 
@@ -233,13 +233,14 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                     checks.append(_check("Item", "fail", f"{line.description}: not on the PO"))
                     continue
                 it = items[pidx]
-                q, _, _ = _qty_as(line, it["unit"], it["pack"])
+                q, _, assumed = _qty_as(line, it["unit"], it["pack"])
                 if line.unclear:
                     checks.append(_check("Readability", "warn",
                                          f"{line.description}: AI was not confident reading this line"))
                 rep["matched"] += 1
                 inv_lines.append({"label": label, "pidx": pidx, "qty": q, "line": line, "raw": _raw(line),
-                                  "printed": _printed_unit(line), "written": _written(line, it["unit"])})
+                                  "printed": _printed_unit(line), "assumed": assumed,
+                                  "written": _written(line, it["unit"])})
             rep["status"] = _worst([c["status"] for c in checks])
             inv_reports.append(rep)
         if not invoices:
@@ -257,14 +258,32 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
             dq = sum(x["qty"] for x in dls) if dls and all(x["qty"] is not None for x in dls) else None
             iq = sum(x["qty"] for x in ils) if ils and all(x["qty"] is not None for x in ils) else None
             u, pack = it["unit"], it["pack"]
+            other_u = "CTN" if u == "PCS" else "PCS"
             inv_written = " + ".join(x["written"] for x in ils if x["written"]) or None
             deli_written = " + ".join(x["written"] for x in dls if x["written"]) or None
+            # The quantity as written (whatever the unit), and whether the document printed no unit at all
+            r_inv = sum(x["raw"] for x in ils) if ils and all(x["raw"] is not None for x in ils) else None
+            r_deli = sum(x["raw"] for x in dls) if dls and all(x["raw"] is not None for x in dls) else None
+            inv_unitless = bool(ils) and all(x["assumed"] for x in ils)
+            deli_unitless = bool(dls) and all(x["assumed"] for x in dls)
+
+            def said(q, unitless, raw):
+                """How a note names a document's quantity: no unit printed -> say so, don't pretend it's CTN."""
+                return f"{_fmt_num(raw)}, no unit printed" if unitless and raw is not None else _both_units(q, u, pack)
+
+            def readings(q, unitless, raw):
+                """Quantity in the PO unit: one reading, or two (as PCS and as CTN) when no unit is printed."""
+                if unitless and raw is not None and pack and pack > 1 and u in ("PCS", "CTN"):
+                    return [(_num(_convert(raw, uu, u, pack)), uu) for uu in (u, other_u)]
+                return [(q, None)]
+
             if not ils:
                 state, status = "no_invoice", "fail"
-                note = f"On the deli note ({_both_units(dq, u, pack)}) but not on the supplier invoice - not deducted"
+                note = (f"On the deli note ({said(dq, deli_unitless, r_deli)}) but not on the supplier invoice "
+                        f"- not deducted")
             elif not dls:
                 state, status = "no_deli", "fail"
-                note = f"On the invoice ({_both_units(iq, u, pack)}) but not on any deli note - nothing delivered"
+                note = f"On the invoice ({said(iq, inv_unitless, r_inv)}) but not on any deli note - nothing delivered"
             elif dq is None or iq is None:
                 state, status = "unknown", "warn"
                 note = "Quantity could not be read on both documents - not deducted, check manually"
@@ -275,11 +294,32 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
             else:
                 # Not the same number: one document may count pieces and the other cartons. Compare them
                 # through pieces per carton (master data PcsPerCtn), e.g. invoice 17,000 PCS = deli note 170 CTN.
+                # 1) A quantity printed without a unit is tried as PCS and as CTN (invoice "17,000" = 170 CTN).
+                found = next(((a, ua, b, ub) for a, ua in readings(iq, inv_unitless, r_inv)
+                              for b, ub in readings(dq, deli_unitless, r_deli)
+                              if a is not None and b is not None and abs(a - b) <= 1e-4), None)
+                # 2) Both print a unit but one is really the other unit (invoice "17,000 CTN" = deli note 170 CTN)
                 same_kind = len({x["printed"] for x in ils}) == 1 and len({x["printed"] for x in dls}) == 1
-                r_inv = sum(x["raw"] for x in ils) if all(x["raw"] is not None for x in ils) else None
-                r_deli = sum(x["raw"] for x in dls) if all(x["raw"] is not None for x in dls) else None
-                mix = _unit_mixup(r_inv, r_deli, pack) if same_kind else None
-                if mix:
+                mix = _unit_mixup(r_inv, r_deli, pack) if same_kind and not found else None
+                if found:
+                    iq, inv_u, dq, deli_u = found
+                    if deli_u:   # the deli note printed no unit: deduct it in the reading that agrees
+                        for x in dls:
+                            x["qty"] = _num(_convert(x["raw"], deli_u, u, pack))
+                            x["conv"] = deli_u != u
+                    read = []
+                    if inv_u:
+                        inv_written = f"{_fmt_num(r_inv)}, no unit printed: read as {inv_u}"
+                        read.append(f"invoice {_fmt_num(r_inv)} read as {inv_u}")
+                    if deli_u:
+                        deli_written = f"{_fmt_num(r_deli)}, no unit printed: read as {deli_u}"
+                        read.append(f"deli note {_fmt_num(r_deli)} read as {deli_u}")
+                    state, status = "match", "pass"
+                    note = (f"No unit printed - {' and '.join(read)} = {_both_units(iq, u, pack)} at "
+                            f"{_fmt_num(pack)} pcs/ctn ({it['pack_src']}): invoice and deli note agree, deducted "
+                            f"from the PO")
+                    counted.add(p)
+                elif mix:
                     inv_u, deli_u = mix
                     for x in dls:   # deduct the deli note's quantity in the PO unit
                         x["qty"] = _num(_convert(x["raw"], deli_u, u, pack))
@@ -298,9 +338,15 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                     state, status = "mismatch", "fail"
                     also = (f", also when converted at {_fmt_num(pack)} pcs/ctn ({it['pack_src']})"
                             if pack and pack > 1 else "")
-                    note = (f"Invoice {_both_units(iq, u, pack)} vs deli note {_both_units(dq, u, pack)}: "
-                            f"difference {_both_units(_num(abs(iq - dq)), u, pack)}{also} - not deducted until "
-                            f"they agree")
+                    if inv_unitless or deli_unitless:
+                        # a quantity without a unit has no single "difference": it was tried as PCS and as CTN
+                        note = (f"Invoice {said(iq, inv_unitless, r_inv)} vs deli note "
+                                f"{said(dq, deli_unitless, r_deli)}: not the same as PCS or as CTN{also} - "
+                                f"not deducted until they agree")
+                    else:
+                        note = (f"Invoice {_both_units(iq, u, pack)} vs deli note {_both_units(dq, u, pack)}: "
+                                f"difference {_both_units(_num(abs(iq - dq)), u, pack)}{also} - not deducted "
+                                f"until they agree")
             sim = max((similarity(a["line"].description, b["line"].description) for a in ils for b in dls), default=None)
             if sim is None:
                 desc_state, desc_status = None, None

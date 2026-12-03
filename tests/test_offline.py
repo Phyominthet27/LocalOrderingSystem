@@ -277,8 +277,9 @@ def _fish_paste_delivery(po_qty, po_uom, inv_qty, inv_uom, deli, pack=100):
     inv = Invoice(invoice_no="INV-1", po_reference="PG-0345",
                   lines=[InvoiceLine(description="SLY Fried Rakhine Fish Paste", qty=inv_qty, uom=inv_uom)])
     dos = [DeliveryOrder(do_no=f"DN00000061{k + 2}", po_reference="PG-0345",
-                         lines=[DeliveryOrderLine(description="May Yee Mon Rakhine Fish paste (1*5*20packs)", qty=q,
-                                                  uom=u)]) for k, (q, u) in enumerate(deli)]
+                         lines=[DeliveryOrderLine(description="May Yee Mon Rakhine Fish paste (1*5*20packs)",
+                                                  **(d if isinstance(d, dict) else {"qty": d[0], "uom": d[1]}))])
+            for k, d in enumerate(deli)]
     match = [LineMatch(invoice_index=0, po_index=0, description_status="similar", reason="")]
     return build_report(po, dos, [match] * len(dos), [], [pack], invoices=[inv], inv_matches=match)
 
@@ -288,8 +289,9 @@ def test_delivery_invoice_in_pcs_deli_note_in_ctn_agree_through_pcsperctn():
     rep = _fish_paste_delivery(500, "CTN", 17000, None, [(170, "CTN")])
     x = rep["reconcile"][0]
     assert x["state"] == "match" and x["status"] == "pass" and x["counted"]
-    assert x["invoice_qty"] == 170 and x["deli_qty"] == 170 and x["invoice_written"] == "17,000 PCS"
-    assert "Invoice 17,000 PCS = deli note 170 CTN at 100 pcs/ctn (PcsPerCtn in master data)" in x["note"]
+    assert x["invoice_qty"] == 170 and x["deli_qty"] == 170
+    assert x["invoice_written"] == "17,000, no unit printed: read as PCS"
+    assert "invoice 17,000 read as PCS = 170 CTN (17,000 PCS) at 100 pcs/ctn (PcsPerCtn in master data)" in x["note"]
     item = rep["items"][0]
     assert item["delivered"] == 170 and item["remaining"] == 330 and item["state"] == "partial"
 
@@ -298,9 +300,18 @@ def test_delivery_deli_note_in_ctn_on_a_pcs_po_is_deducted_in_pcs():
     # PO and invoice in PCS; the deli note writes 170 without a unit (cartons): 170 CTN = 17,000 PCS
     rep = _fish_paste_delivery(50000, "PCS", 17000, "PCS", [(170, None)])
     x = rep["reconcile"][0]
-    assert x["state"] == "match" and x["counted"] and x["deli_written"] == "170 CTN"
+    assert x["state"] == "match" and x["counted"] and x["deli_written"] == "170, no unit printed: read as CTN"
     assert rep["items"][0]["delivered"] == 17000                        # deducted in the PO unit, PCS
     assert rep["items"][0]["deliveries"][0]["converted"] is True
+
+
+def test_delivery_invoice_without_unit_vs_deli_note_printing_both_units():
+    # As read on the server: invoice "17,000" (no unit); deli note 170 CTN and 17,000 PCS on the same line
+    rep = _fish_paste_delivery(500, "CTN", 17000, None,
+                               [{"qty": 17000, "uom": "PCS", "qty_ctn": 170, "qty_pcs": 17000, "packing_size": "1x5x20"}])
+    x = rep["reconcile"][0]
+    assert x["state"] == "match" and x["counted"] and x["invoice_qty"] == 170 and x["deli_qty"] == 170
+    assert rep["items"][0]["delivered"] == 170
 
 
 def test_delivery_still_differs_after_pcsperctn_is_not_deducted():
@@ -309,7 +320,7 @@ def test_delivery_still_differs_after_pcsperctn_is_not_deducted():
     x = rep["reconcile"][0]
     assert x["state"] == "mismatch" and not x["counted"] and rep["items"][0]["delivered"] == 0
     assert "also when converted at 100 pcs/ctn (PcsPerCtn in master data)" in x["note"]
-    assert "deli note 275 CTN (27,500 PCS)" in x["note"]
+    assert "Invoice 32,500, no unit printed vs deli note 275 CTN (27,500 PCS): not the same as PCS or as CTN" in x["note"]
 
 
 def test_delivery_pcsperctn_of_one_never_converts():
