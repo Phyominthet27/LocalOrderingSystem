@@ -13,6 +13,11 @@ A web app for the Order Management team. It checks a **Purchase Order (Excel)** 
 3. **Review and generate**: the packing list is pre-filled (SAP code and SAP description from the PO,
    MFG/EXP dates and cartons from the invoice, pcs = ctn × pack size). The user edits it, then downloads the Excel file.
    If any check **fails**, the user must tick a confirmation box before generating.
+4. **Send email** (next to Generate): enter **To** and **CC** (several addresses with commas), check the subject and
+   message, and click **Send**. The server makes the Excel from the table on screen and attaches it, so nobody has to
+   generate it first. Replies go to the signed-in user's email; the last To/CC are remembered in that browser.
+   Needs the mail settings `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_USE_TLS` in `.env`
+   (same names as PAF); without them the form says email isn't set up.
 
 ## Checks (MVP scope, mapped to the Local Order Automate modules)
 

@@ -51,6 +51,16 @@ PORTAL_PUBLIC_KEY_FILE = os.environ.get("PORTAL_PUBLIC_KEY_FILE", "").strip()  #
 APP_URL = os.environ.get("APP_URL", "").strip().rstrip("/")                  # this app as browsers open it
 SESSION_HOURS = float(os.environ.get("SESSION_HOURS", "12"))                 # idle time before signing in again
 
+# ---- Email: "Send email" for the packing list (same setting names as PAF and the Access Portal).
+# SMTP_HOST empty = email is not set up; the Send email form says so.
+SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587") or 587)
+SMTP_USER = os.environ.get("SMTP_USER", "").strip()
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", "").strip()            # e.g. Local Order Verification <mailbox@pahtama.com>
+SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "true").strip().lower() not in ("0", "false", "no", "off")
+MAIL_MAX_RECIPIENTS = 20                                         # To + CC together
+
 MAX_DELIVERY_FILES = 20
 MAX_INVOICE_FILES = 10
 MAX_UPLOAD_MB = 30

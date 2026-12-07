@@ -270,6 +270,7 @@ async function loadStatus() {
     }
     setUser(s.user);
     applyPermissions(s.permissions || []);
+    mailState.enabled = !!s.email?.enabled; mailState.from = s.email?.from || "";
     const chip = $("#ai-chip");
     chip.className = "ai-chip " + (s.mock ? "demo" : s.api_key_set ? "on" : "off");
     $("#ai-text").textContent = s.mock ? "Demo mode" : s.api_key_set ? "AI online" : "AI not connected";
@@ -678,19 +679,28 @@ function totals() {
   $("#tot-pcs").textContent = fmt(rows.reduce((s, r) => s + (r.qty_pcs || 0), 0));
 }
 $("#btn-add").addEventListener("click", () => addRow());
-$("#btn-gen").addEventListener("click", async () => {
+// The packing list as on screen (header + rows), after the same warnings for Generate and Send email;
+// null when the user stops at a warning. `verb` completes "... to generate anyway" / "Generate anyway?".
+function packingListRequest(verb) {
   if (inv.data && inv.data.report.overall === "fail" && !$("#override").checked) {
-    toast("Validation failed. Fix the discrepancies, or tick the confirmation box to generate anyway.", "warn", 6000);
+    toast(`Validation failed. Fix the discrepancies, or tick the confirmation box to ${verb} anyway.`, "warn", 6000);
     $("#override-wrap").animate([{ transform: "translateX(0)" }, { transform: "translateX(-8px)" }, { transform: "translateX(8px)" }, { transform: "translateX(0)" }], { duration: 400 });
-    return;
+    return null;
   }
   const lines = readRows().filter((r) => r.description || r.sap_code);
+  if (!lines.length) { toast("The packing list has no rows yet.", "warn"); return null; }
   const missing = lines.filter((r) => !r.mfg_date || !r.exp_date || (r.qty_ctn == null && r.qty_pcs == null)).length;
-  if (missing && !confirm(`${missing} row(s) are missing MFG/EXP date or quantity. Generate anyway?`)) return;
-  const body = {
+  const Verb = verb[0].toUpperCase() + verb.slice(1);
+  if (missing && !confirm(`${missing} row(s) are missing MFG/EXP date or quantity. ${Verb} anyway?`)) return null;
+  return {
     header: { supplier_name: $("#h-supplier").value, po_no: $("#h-po").value, sap_po_no: $("#h-sappo").value, remark: $("#h-remark").value, deli_date: $("#h-deli").value, storage_temperature: $("#h-temp").value },
     lines, check_id: inv.data?.check_id ?? null,
   };
+}
+$("#btn-gen").addEventListener("click", async () => {
+  const body = packingListRequest("generate");
+  if (!body) return;
+  const lines = body.lines;
   const btn = $("#btn-gen");
   btn.disabled = true;
   try {
@@ -703,6 +713,66 @@ $("#btn-gen").addEventListener("click", async () => {
     toast(`${name} downloaded${body.check_id ? " and saved to history" : ""}`, "pass");
     if (body.check_id) { $("#pl-saved").textContent = `last generated ${fmtDateTime(new Date().toISOString())}`; inv.data.packing_list = { header: body.header, lines }; }
   } catch (e) { toast(e.message, "fail"); } finally { btn.disabled = false; }
+});
+
+/* ---------------------------------------------------------------- Send the packing list by email */
+// The server makes the Excel from the table on screen and attaches it, so nobody has to generate it first.
+const mailState = { enabled: false, from: "", body: null };
+const MAIL_KEY = "lo-mail-recipients";                       // last To / CC, remembered in this browser only
+const MAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[A-Za-z]{2,}$/;
+const splitEmails = (s) => s.split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+const badEmails = (list) => list.filter((a) => !MAIL_RE.test(a.replace(/^.*<(.+)>\s*$/, "$1")));
+function plFileName(h) {
+  const po = (h.po_no || h.sap_po_no || "PO").replace(/[^A-Za-z0-9_-]/g, "") || "PO";
+  const d = new Date(), p = (n) => String(n).padStart(2, "0");
+  return `Packing List_${po}_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.xlsx`;
+}
+function mailError(msg) { $("#mail-err").textContent = msg; $("#mail-err").classList.toggle("hidden", !msg); }
+$("#btn-mail").addEventListener("click", () => {
+  const body = packingListRequest("email it");
+  if (!body) return;
+  mailState.body = body;
+  const h = body.header, po = h.po_no || h.sap_po_no;
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(MAIL_KEY) || "{}"); } catch { /* storage blocked */ }
+  if (!$("#mail-to").value) $("#mail-to").value = saved.to || "";
+  if (!$("#mail-cc").value) $("#mail-cc").value = saved.cc || "";
+  $("#mail-subject").value = ["Packing List", po ? `PO ${po}` : "", h.supplier_name].filter(Boolean).join(" - ");
+  $("#mail-msg").value = `Dear team,\n\nPlease find attached the packing list${po ? ` for PO ${po}` : ""}${h.supplier_name ? ` (${h.supplier_name})` : ""}.\n\nThank you.`;
+  $("#mail-file").textContent = plFileName(h);
+  const ctn = body.lines.reduce((s, r) => s + (r.qty_ctn || 0), 0);
+  $("#mail-lines").textContent = `${body.lines.length} item${body.lines.length === 1 ? "" : "s"} · ${fmt(ctn)} ctn`;
+  $("#mail-from").textContent = mailState.from ? `From: ${mailState.from}` : "";
+  $("#mail-off").classList.toggle("hidden", mailState.enabled);
+  $("#mail-send").disabled = !mailState.enabled;
+  mailError("");
+  $("#mail-dlg").showModal();
+  $("#mail-to").focus();
+});
+const closeMail = () => $("#mail-dlg").close();
+$("#mail-close").addEventListener("click", closeMail);
+$("#mail-cancel").addEventListener("click", closeMail);
+$("#mail-dlg").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeMail(); });   // click outside
+$("#mail-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const to = splitEmails($("#mail-to").value), cc = splitEmails($("#mail-cc").value);
+  if (!to.length) { mailError("Enter at least one email address to send to."); $("#mail-to").focus(); return; }
+  const bad = badEmails([...to, ...cc]);
+  if (bad.length) { mailError(`Not an email address: ${bad.join(", ")}`); return; }
+  mailError("");
+  const btn = $("#mail-send");
+  btn.disabled = true; btn.classList.add("sending"); $("#mail-send-text").textContent = "Sending…";
+  try {
+    const r = await (await api.post("/api/packing-list/email", {
+      to, cc, subject: $("#mail-subject").value, message: $("#mail-msg").value, packing_list: mailState.body,
+    })).json();
+    try { localStorage.setItem(MAIL_KEY, JSON.stringify({ to: $("#mail-to").value, cc: $("#mail-cc").value })); } catch { /* storage blocked */ }
+    closeMail();
+    toast(`Packing list sent to ${r.to.join(", ")}${r.cc.length ? ` · cc ${r.cc.join(", ")}` : ""}`, "pass", 7000);
+    const b = mailState.body;
+    if (b.check_id && inv.data) { $("#pl-saved").textContent = `last emailed ${fmtDateTime(new Date().toISOString())}`; inv.data.packing_list = { header: b.header, lines: b.lines }; }
+  } catch (err) { mailError(err.message); }
+  finally { btn.disabled = !mailState.enabled; btn.classList.remove("sending"); $("#mail-send-text").textContent = "Send"; }
 });
 
 /* ================================================================ DELIVERY CHECK */

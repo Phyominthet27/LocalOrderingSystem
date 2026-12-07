@@ -5,10 +5,11 @@ Run:  python -m uvicorn app.main:app --port 8000   (or double-click "Start Local
 import asyncio
 import datetime as dt
 import hashlib
+import html
 import logging
 import os
 import re
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from urllib.parse import urlencode
 
@@ -17,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db, delivery, master_data, price_history, sso
+from . import config, db, delivery, mailer, master_data, price_history, sso
 
 if os.environ.get("MOCK_AI") == "1":
     from . import mock_ai as ai
@@ -158,6 +159,7 @@ def status(request: Request):
     return {"mock": mock, "api_key_set": mock or bool(os.environ.get("ANTHROPIC_API_KEY", "").startswith("sk-ant-")),
             "model": config.CLAUDE_MODEL, "unusual_price_pct": config.UNUSUAL_PRICE_PCT, "master": db.master_meta(),
             "sign_in": sso.enabled(), "can_set_key": not sso.enabled(), "permissions": user_permissions(request),
+            "email": {"enabled": mailer.enabled(), "from": mailer.sender()},
             "user": {k: user.get(k) or ([] if k == "roles" else "")
                      for k in ("name", "username", "email", "employee_no", "roles")} if user else None}
 
@@ -258,6 +260,11 @@ async def revalidate(req: ValidateRequest):
             "report": validate(req.po, invoices, matches, master)}
 
 
+def _packing_list_name(req: PackingListRequest) -> str:
+    po = re.sub(r"[^A-Za-z0-9_-]", "", req.header.po_no or req.header.sap_po_no or "PO") or "PO"
+    return f"Packing List_{po}_{dt.date.today():%Y%m%d}.xlsx"
+
+
 @app.post("/api/packing-list", dependencies=[need(CHECKS_RUN)])
 def packing_list(req: PackingListRequest):
     if not req.lines:
@@ -265,13 +272,81 @@ def packing_list(req: PackingListRequest):
     content = build_packing_list(req)
     if req.check_id:
         db.save_packing_list(req.check_id, req.model_dump(exclude={"check_id"}))
-    po = re.sub(r"[^A-Za-z0-9_-]", "", req.header.po_no or req.header.sap_po_no or "PO") or "PO"
-    name = f"Packing List_{po}_{dt.date.today():%Y%m%d}.xlsx"
+    name = _packing_list_name(req)
     return Response(
         content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{name}"'},
     )
+
+
+class _EmailRequest(BaseModel):
+    to: Union[str, List[str]] = ""
+    cc: Union[str, List[str]] = ""
+    subject: str = ""
+    message: str = ""
+    packing_list: PackingListRequest
+
+
+def _email_bodies(req: PackingListRequest, message: str, sender_name: str) -> tuple:
+    """Plain text and HTML body: the user's message, then the packing list's key facts."""
+    h = req.header
+    facts = [("PO No.", h.po_no), ("SAP PO No.", h.sap_po_no), ("Supplier", h.supplier_name),
+             ("Deli date", h.deli_date), ("Remark", h.remark), ("Storage temperature", h.storage_temperature),
+             ("Items", str(len(req.lines))),
+             ("Total cartons", f"{sum(l.qty_ctn or 0 for l in req.lines):,.0f}")]
+    facts = [(k, v) for k, v in facts if v]
+    signature = f"Sent by {sender_name} from Local Order Verification" if sender_name else \
+        "Sent from Local Order Verification"
+    text = (message.strip() + "\n\n" if message.strip() else "") + \
+        "\n".join(f"{k}: {v}" for k, v in facts) + f"\n\nThe packing list is attached (Excel).\n\n{signature}\n"
+    e = html.escape
+    rows = "".join(f'<tr><td style="padding:3px 14px 3px 0;color:#667">{e(k)}</td><td style="padding:3px 0">'
+                   f'<b>{e(str(v))}</b></td></tr>' for k, v in facts)
+    msg_html = "".join(f"<p style='margin:0 0 10px'>{e(p)}</p>" for p in message.strip().split("\n\n") if p.strip())
+    msg_html = msg_html.replace("\n", "<br>")
+    body = (f'<div style="font:14px/1.5 Segoe UI,Arial,sans-serif;color:#1a1f36">{msg_html}'
+            f'<table style="border-collapse:collapse;margin:14px 0;font-size:13px">{rows}</table>'
+            f'<p style="margin:0 0 14px">The packing list is attached (Excel).</p>'
+            f'<p style="margin:0;color:#889;font-size:12px">{e(signature)}</p></div>')
+    return text, body
+
+
+@app.post("/api/packing-list/email", dependencies=[need(CHECKS_RUN)])
+async def packing_list_email(body: _EmailRequest, request: Request):
+    """Email the packing list Excel (made from the table on screen - no need to download it first)."""
+    if not mailer.enabled():
+        raise HTTPException(503, "Email is not set up on this server yet. Ask the admin to add the mail settings "
+                                 "(SMTP_HOST, SMTP_USER, SMTP_PASSWORD, SMTP_FROM) to the server's .env.")
+    try:
+        to, cc = mailer.parse_addresses(body.to), mailer.parse_addresses(body.cc)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    cc = [a for a in cc if a.lower() not in {t.lower() for t in to}]
+    if not to:
+        raise HTTPException(400, "Enter at least one email address to send to.")
+    if len(to) + len(cc) > config.MAIL_MAX_RECIPIENTS:
+        raise HTTPException(400, f"Send to at most {config.MAIL_MAX_RECIPIENTS} addresses (To and CC together).")
+    req = body.packing_list
+    if not req.lines:
+        raise HTTPException(400, "Packing list has no lines.")
+    content = build_packing_list(req)
+    if req.check_id:
+        db.save_packing_list(req.check_id, req.model_dump(exclude={"check_id"}))
+    name = _packing_list_name(req)
+    user = request.state.user or {}
+    po = req.header.po_no or req.header.sap_po_no or ""
+    subject = body.subject.strip() or " - ".join(x for x in ("Packing List", f"PO {po}" if po else "",
+                                                             req.header.supplier_name) if x)
+    text, html_body = _email_bodies(req, body.message, user.get("name", ""))
+    msg = mailer.build_message(to, cc, subject[:250], text, html_body, name, content,
+                               reply_to=user.get("email") or None)
+    try:
+        await asyncio.to_thread(mailer.send, msg, to + cc)
+    except mailer.MailError as e:
+        raise HTTPException(502, str(e))
+    log.info("Packing list %s emailed by %s to %d recipient(s)", name, user.get("username") or "this PC", len(to + cc))
+    return {"ok": True, "to": to, "cc": cc, "file": name}
 
 
 # ---------------------------------------------------------------- delivery check

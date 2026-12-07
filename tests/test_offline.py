@@ -845,3 +845,101 @@ def test_uam_guide_user_without_email(monkeypatch, tmp_path):
     assert c.get("/api/status").json()["user"]["email"] == ""
     session = db.session_get(sso._hash(c.cookies.get(sso.COOKIE)))
     assert session["user"]["sub"] == "7"
+
+
+# ---------------------------------------------------------------- Send the packing list by email
+
+class FakeSMTP:
+    """Stands in for the mail server: keeps what would have been sent."""
+    sent, logins, tls = [], [], []
+
+    def __init__(self, host, port, timeout=None):
+        self.host, self.port = host, port
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def ehlo(self):
+        pass
+
+    def starttls(self, context=None):
+        FakeSMTP.tls.append(True)
+
+    def login(self, user, password):
+        FakeSMTP.logins.append(user)
+
+    def send_message(self, msg, to_addrs=None):
+        FakeSMTP.sent.append((msg, list(to_addrs)))
+        return {}
+
+
+PL_BODY = {"header": {"supplier_name": "Honesty", "po_no": "HS261002", "sap_po_no": "22581", "deli_date": "2026-12-07",
+                      "remark": "1st Time Delivery", "storage_temperature": "Dry"},
+           "lines": [{"sap_code": "4001111002", "description": "Moshi BBQ 65g", "packing_size": "1x60",
+                      "mfg_date": "2026-10-16", "exp_date": "2027-04-16", "qty_ctn": 110}]}
+
+
+def _mail_setup(monkeypatch, host="smtp.test"):
+    from app import config, mailer
+    for name, value in {"SMTP_HOST": host, "SMTP_PORT": 587, "SMTP_USER": "orders@pahtama.test",
+                        "SMTP_PASSWORD": "x", "SMTP_FROM": "Local Order Verification <orders@pahtama.test>",
+                        "SMTP_USE_TLS": True}.items():
+        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(mailer.smtplib, "SMTP", FakeSMTP)
+    FakeSMTP.sent, FakeSMTP.logins, FakeSMTP.tls = [], [], []
+
+
+def test_email_packing_list_without_generating_it_first(monkeypatch):
+    _mail_setup(monkeypatch)
+    c = TestClient(app, client=LOCAL)
+    assert c.get("/api/status").json()["email"] == {"enabled": True,
+                                                    "from": "Local Order Verification <orders@pahtama.test>"}
+    r = c.post("/api/packing-list/email", json={"to": "wh@pahtama.com; boss@pahtama.com",
+                                                "cc": ["qa@pahtama.com", "WH@pahtama.com"], "subject": "",
+                                                "message": "Dear team,\n\nPlease see attached.", "packing_list": PL_BODY})
+    assert r.status_code == 200, r.text
+    assert r.json()["to"] == ["wh@pahtama.com", "boss@pahtama.com"] and r.json()["cc"] == ["qa@pahtama.com"]
+    msg, rcpts = FakeSMTP.sent[0]
+    assert rcpts == ["wh@pahtama.com", "boss@pahtama.com", "qa@pahtama.com"]
+    assert msg["To"] == "wh@pahtama.com, boss@pahtama.com" and msg["Cc"] == "qa@pahtama.com"
+    assert msg["Subject"] == "Packing List - PO HS261002 - Honesty" and msg["Reply-To"] is None
+    assert FakeSMTP.tls and FakeSMTP.logins == ["orders@pahtama.test"]
+    files = [p for p in msg.iter_attachments()]
+    assert len(files) == 1 and files[0].get_filename().startswith("Packing List_HS261002_")
+    data = files[0].get_payload(decode=True)
+    assert data[:2] == b"PK"                                                   # a real .xlsx file
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    assert any("Moshi BBQ 65g" == cell.value for row in wb.active.iter_rows() for cell in row)
+    text = msg.get_body(preferencelist=("plain",)).get_content()
+    assert "Please see attached." in text and "PO No.: HS261002" in text
+
+
+def test_email_refuses_bad_or_missing_addresses_and_no_mail_server(monkeypatch):
+    _mail_setup(monkeypatch)
+    c = TestClient(app, client=LOCAL)
+    send = lambda **kw: c.post("/api/packing-list/email", json={"packing_list": PL_BODY, **kw})  # noqa: E731
+    r = send(to="warehouse, wh@pahtama.com")
+    assert r.status_code == 400 and "Not an email address: warehouse" in r.json()["detail"]
+    assert send(to="").status_code == 400
+    assert send(to=[f"u{i}@pahtama.com" for i in range(21)]).status_code == 400
+    assert send(to="wh@pahtama.com", packing_list={"header": {}, "lines": []}).status_code in (400, 422)
+    assert not FakeSMTP.sent
+    _mail_setup(monkeypatch, host="")                                          # email not set up
+    r = send(to="wh@pahtama.com")
+    assert r.status_code == 503 and "SMTP_HOST" in r.json()["detail"]
+    assert c.get("/api/status").json()["email"]["enabled"] is False
+
+
+def test_email_reply_goes_to_the_signed_in_user(monkeypatch, tmp_path):
+    portal = _portal(monkeypatch, tmp_path)
+    _mail_setup(monkeypatch)
+    c = TestClient(app, client=("10.0.0.25", 50000))
+    _sign_in(c, portal)
+    r = c.post("/api/packing-list/email", json={"to": "wh@pahtama.com", "packing_list": PL_BODY})
+    assert r.status_code == 200, r.text
+    msg, _ = FakeSMTP.sent[0]
+    assert msg["Reply-To"] == "aye@pahtama.com"
+    assert "Sent by Aye Aye from Local Order Verification" in msg.get_body(preferencelist=("plain",)).get_content()
