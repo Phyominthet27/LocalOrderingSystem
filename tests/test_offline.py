@@ -187,6 +187,34 @@ def test_unusual_price_change_flagged_red():
     assert seaweed["trend"] == "same" and not seaweed["unusual"]
 
 
+def test_same_item_same_price_on_two_invoice_lines_is_one_price_row():
+    """Screenshot case: the item is on two invoice lines (e.g. two batches) at the same price -> one row."""
+    from app import db, price_history
+    po = asyncio.run(mock_ai.extract_po(""))
+    inv = asyncio.run(mock_ai.extract_invoice("x.pdf", b""))
+    inv.invoice_no = "DUP-TEST-1"
+    rep1 = validate(po, inv, asyncio.run(mock_ai.match_lines(po, inv)))
+    cid = db.save_check("invoice", po.model_dump(), [inv.model_dump()], rep1, [], inv.invoice_no, {})
+    db.add_price_records(cid, price_history.compare_and_flag(po, inv, rep1))
+
+    # Next invoice: BBQ on two lines (two batches), both 82,000 per CTN (+13.9% vs 72,000)
+    inv2 = inv.model_copy(deep=True)
+    inv2.invoice_no = "DUP-TEST-2"
+    inv2.lines[0].unit_price, inv2.lines[0].qty, inv2.lines[0].amount = 82000, 60, 82000 * 60
+    batch2 = inv2.lines[0].model_copy(update={"qty": 50, "amount": 82000 * 50, "mfg_date": "2026-10-20"})
+    inv2.lines.insert(1, batch2)
+    po2 = po.model_copy(deep=True)
+    po2.lines[0].price_ctn = 82000
+    rep2 = validate(po2, inv2, asyncio.run(mock_ai.match_lines(po2, inv2)))
+    recs = price_history.compare_and_flag(po2, inv2, rep2)
+    bbq = [r for r in rep2["price_history"] if r["sap_code"] == "4001111002"]
+    assert len(bbq) == 1 and bbq[0]["lines"] == 2 and bbq[0]["unusual"]
+    assert rep2["unusual_prices"] == 1                                        # counted once
+    assert sum(1 for r in recs if r["sap_code"] == "4001111002") == 1          # saved once
+    flagged = [l for l in rep2["lines"] if any(c["check"] == "Price history" for c in l["checks"])]
+    assert len(flagged) == 2                                                  # each invoice line keeps its flag
+
+
 def test_delivery_progress_multiple_files_and_history():
     client = TestClient(app, client=LOCAL)
     files = [("do_files", ("DO-001.pdf", b"%PDF")), ("do_files", ("DO-002.pdf", b"%PDF")),

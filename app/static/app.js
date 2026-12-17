@@ -409,7 +409,8 @@ $("#btn-check").addEventListener("click", async () => {
     await scan.stop(true);
     renderInvoice(data);
     toast(`Check #${data.check_id} saved to history`, "pass");
-    if (data.report.unusual_prices) toast(`${data.report.unusual_prices} unusual price change(s) found`, "fail", 7000);
+    const unusualNow = mergePriceRows(data.report.price_history).filter((r) => r.unusual).length;
+    if (unusualNow) toast(`${unusualNow} unusual price change(s) found`, "fail", 7000);
     refreshHistCount();
   } catch (e) {
     await scan.stop(false);
@@ -520,16 +521,35 @@ function invoicesCard(list, d) {
     </div>`).join("")}</div></div>`;
 }
 
+// The same item at the same price on several invoice lines is one row ("on 2 invoice lines").
+// The server already merges them; this also merges checks saved before that rule.
+function mergePriceRows(rows) {
+  const out = [], byKey = new Map();
+  for (const r of rows || []) {
+    const k = [r.sap_code || r.description, r.unit, r.current_price].join("|");
+    const nos = r.invoice_nos?.length ? r.invoice_nos : r.invoice_no ? [r.invoice_no] : [];
+    const m = byKey.get(k);
+    if (m) {
+      m.lines += r.lines || 1;
+      nos.forEach((n) => { if (!m.invoice_nos.includes(n)) m.invoice_nos.push(n); });
+      continue;
+    }
+    const row = { ...r, lines: r.lines || 1, invoice_nos: [...nos] };
+    byKey.set(k, row); out.push(row);
+  }
+  return out;
+}
 function priceHistoryCard(rows, pct, d) {
-  if (!rows || !rows.length) return "";
+  rows = mergePriceRows(rows);
+  if (!rows.length) return "";
   const unusual = rows.filter((r) => r.unusual).length;
-  const multiInv = new Set(rows.map((r) => r.invoice_no || "")).size > 1;
+  const multiInv = new Set(rows.flatMap((r) => r.invoice_nos)).size > 1;
   return `<div class="glass card reveal ${unusual ? "alarm-card" : ""}" style="--d:${d}">
     <h3 class="sec"><span class="doc-ico hist">${ICON.tag}</span>Price vs last check <small>flagged when the change is ${fmt(pct)}% or more</small>
       ${unusual ? `<span class="grow"></span><span class="badge fail pulse">${unusual} unusual</span>` : ""}</h3>
     <div class="tbl-wrap"><table class="tbl prices"><thead><tr><th>Item</th><th class="num">Last checked</th><th class="num">Current</th><th>Change</th><th>Remark</th></tr></thead><tbody>
     ${rows.map((r, i) => `<tr class="${r.unusual ? "unusual" : ""}" style="--i:${i}">
-      <td><div class="strong">${esc(r.description)}</div><div class="sub">${esc(r.sap_code || "")}${multiInv && r.invoice_no ? " · " + esc(r.invoice_no) : ""}</div></td>
+      <td><div class="strong">${esc(r.description)}</div><div class="sub">${esc(r.sap_code || "")}${multiInv && r.invoice_nos.length ? " · " + esc(r.invoice_nos.join(", ")) : ""}${r.lines > 1 ? ` · <span class="pill lines-pill" title="The same item at the same price is on ${r.lines} invoice lines - shown once">on ${r.lines} invoice lines</span>` : ""}</div></td>
       <td class="num">${r.last ? `${fmt(r.last.price)} <span class="unit">/${esc(r.last.unit || "")}</span><div class="sub">${fmtDate(r.last.date)}${r.last.invoice_no ? " · " + esc(r.last.invoice_no) : ""}</div>` : '<span class="sub">no earlier check</span>'}</td>
       <td class="num strong">${fmt(r.current_price)} <span class="unit">/${esc(r.unit || "")}</span></td>
       <td>${trendChip(r)}</td>
@@ -544,7 +564,8 @@ function renderInvoice(data, review = null) {
   const invoice = invoices[0] || { lines: [] }, multi = invoices.length > 1;
   const c = report.counts;
   setReview("#inv-review", "#view-invoice", review, "invoice");
-  const unusual = report.unusual_prices || 0;
+  const unusual = report.price_history ? mergePriceRows(report.price_history).filter((r) => r.unusual).length
+    : report.unusual_prices || 0;
   let d = 0;
   const outstanding = report.not_delivered?.length
     ? `<div class="glass card reveal" style="--d:${5}"><h3 class="sec">PO items not on this invoice <small>still outstanding</small></h3>
