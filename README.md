@@ -1,22 +1,25 @@
 # Local Order Document Verification
 
 A web app for the Order Management team. It checks a **Purchase Order (Excel)** against a
-**supplier invoice (PDF or photo, printed or handwritten)** using Claude, then generates the
-**Packing List (to WH)** Excel file in the same layout as `Sample Packing List Form to WH.xlsx`.
+**supplier invoice (PDF or photo, printed or handwritten)** using Claude, checks each delivery (invoice ⇄ deli note ⇄
+PO balance), and generates the **Packing List (to WH)** Excel file from the deli notes, in the same layout as
+`Sample Packing List Form to WH.xlsx`.
 
 ## Flow
 
-1. **Upload**: the PO Excel file and one or more supplier invoice files (PDF/JPG/PNG, up to 10).
-2. **Check with AI**: Claude reads both documents into structured data and matches each invoice
-   line to its PO line, even when the supplier wording differs from the SAP description.
-   Python then runs the checks below (all arithmetic is deterministic, not AI).
-3. **Review and generate**: the packing list is pre-filled (SAP code and SAP description from the PO,
-   MFG/EXP dates and cartons from the invoice, pcs = ctn × pack size). The user edits it, then downloads the Excel file.
-   If any check **fails**, the user must tick a confirmation box before generating.
-   **Add deli note** (top right of the packing list): upload one or more deli notes (PDF, photo or Excel/CSV). The AI
-   reads them and each item on them gets **one row per MFG/EXP batch** with that batch's quantity (whole cartons +
-   loose pcs). Items not on the deli notes keep their rows, remarks typed earlier are kept, the same deli note number
-   twice (e.g. its PDF and its Excel) counts once, and **Undo** puts the rows back.
+1. **Invoice Check**: upload the PO Excel file and one or more supplier invoice files (PDF/JPG/PNG, up to 10).
+   Claude reads both documents into structured data and matches each invoice line to its PO line, even when the
+   supplier wording differs from the SAP description. Python then runs the checks below (all arithmetic is
+   deterministic, not AI).
+2. **Delivery Check**: the PO, the supplier invoice and the deli notes (PDF, photo or Excel/CSV) of a delivery - see
+   *Delivery Check* below.
+3. **Packing list (to WH)**, under the Delivery Check result: made from that delivery's **deli notes** (what arrived).
+   SAP code and SAP description from the PO, **one row per MFG/EXP batch** with that batch's quantity (whole cartons +
+   loose pcs), the deli note date as Deli date, storage temperature from the master data, and a remark from the
+   delivery count ("1st Time Delivery", "2nd Time Delivery", ... "Final Delivery" when the PO is complete, "Full
+   Delivery" when one delivery did it). The same deli note number twice (e.g. its PDF and its Excel) counts once.
+   The user edits it, then downloads the Excel file; it is saved with the delivery check in History. If any check
+   **fails**, the user must tick a confirmation box before generating.
 4. **Send email** (next to Generate): enter **To** and **CC** (several addresses with commas), check the subject and
    message, and click **Send**. The server makes the Excel from the table on screen and attaches it, so nobody has to
    generate it first. Replies go to the signed-in user's email; the last To/CC are remembered in that browser.
@@ -31,7 +34,7 @@ A web app for the Order Management team. It checks a **Purchase Order (Excel)** 
 | 3 Document data extraction | Claude reads printed and handwritten invoices (English/Myanmar) | unclear lines flagged **warn** |
 | 4 Price verification | First the invoice price must be the **same number** as one of the PO prices (per PCS or per CTN). Example: PO 680/PCS and 1000/CTN, invoice 680 → uses 680, basis PCS. If no number is equal and the pieces per carton is known, the price is compared through it: invoice 1,200/PCS × PcsPerCtn 30 = 36,000 = PO price per CTN → pass, basis PCS (half a kyat per piece allowed for a rounded piece price) | no equal / converted PO price = **fail** (`PRICE_TOLERANCE_PCT`, default 0) |
 | 5 Qty reconciliation | Invoice qty vs PO qty **in the price-basis unit**; the other unit is converted with pieces per carton (PO 6.3 CTN × 30 = 189 PCS). "2 ctn + 20 pcs" on one line is read as one total | over-delivery = **fail**, partial = warn with balance |
-| 6 Packing list validation & generation | Pack size, MFG/EXP dates, generates Excel. **Qty (Ctn) = whole cartons, Qty (Pcs) = only the loose pieces of a part carton** (6.3 CTN at 30/ctn → 6 and 9; exactly 6 CTN → 6 and blank) | |
+| 6 Packing list validation & generation | In the Delivery Check, from the deli notes: MFG/EXP dates per batch, generates Excel. **Qty (Ctn) = whole cartons, Qty (Pcs) = only the loose pieces of a part carton** (6.3 CTN at 30/ctn → 6 and 9; exactly 6 CTN → 6 and blank) | |
 
 **Pieces per carton** comes from the master data `PcsPerCtn` column; when that is blank, from the packing size on the PO /
 invoice (e.g. `1x60`). When both exist and differ, the master data is used and the line shows a note. The line table
@@ -248,7 +251,7 @@ app/sso.py           Sign-in through the company Access Portal (OpenID Connect, 
 tools/test_portal.py Local stand-in for the Access Portal, to try the sign-in on a PC
 app/ai.py            Claude calls (PO extraction, invoice OCR, line matching), using structured JSON outputs
 app/po_reader.py     Excel/CSV PO -> text for Claude (works with any column layout)
-app/validation.py    Qty / price / UOM / amount checks and the packing list draft
+app/validation.py    Qty / price / UOM / amount checks; packing list rows from deli notes (rows_from_deli_notes)
 app/packing_list.py  Writes the "Packing List (to WH)" Excel layout
 app/static/index.html  The web UI
 app/mock_ai.py       Offline sample data (MOCK_AI=1)

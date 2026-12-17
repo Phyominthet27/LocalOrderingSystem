@@ -17,7 +17,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=21">
+<link rel="stylesheet" href="/static/app.css?v=22">
 </head>
 <body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -90,7 +90,7 @@
     <div class="review-bar hidden" id="inv-review"></div>
     <div class="hero-title upload-only">
       <h2>Invoice <span class="grad">×</span> Purchase Order</h2>
-      <p>Drop the PO Excel and one or more supplier invoices. AI reads them, checks every product against the master data, every price and quantity, compares prices with the last check, then builds the warehouse packing list.</p>
+      <p>Drop the PO Excel and one or more supplier invoices. AI reads them, checks every product against the master data, every price and quantity, and compares prices with the last check. The warehouse packing list is made in the Delivery Check, from the deli notes.</p>
     </div>
     <div class="glass card upload-only reveal">
       <div class="drops two">
@@ -120,61 +120,6 @@
 
     <div id="inv-results"></div>
 
-    <section class="glass card hidden" id="pl">
-      <h3 class="sec">
-        <span class="doc-ico do"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/></svg></span>
-        Packing list (to WH) <small id="pl-saved"></small>
-        <span class="grow"></span>
-        <span class="pl-dn-status" id="pl-dn-status"></span>
-        <button class="btn-ghost sm hidden" id="pl-dn-undo" title="Put the rows back as they were before the deli notes">Undo</button>
-        <button class="btn-ghost pl-dn-btn" id="btn-pl-dn" title="Read MFG/EXP dates from deli notes (PDF, photo or Excel) - one row per batch">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 18v-6M9 15l3-3 3 3"/></svg>
-          <span id="pl-dn-text">Add deli note</span>
-        </button>
-        <input type="file" id="pl-dn-file" class="hidden" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.xlsx,.xlsm,.csv">
-      </h3>
-      <div class="pl-head">
-        <label class="field">Supplier name<input id="h-supplier"></label>
-        <label class="field">PO No.<input id="h-po"></label>
-        <label class="field">SAP PO No.<input id="h-sappo"></label>
-        <label class="field">Remark<input id="h-remark" list="remark-opts" placeholder="e.g. 1st Time Delivery"></label>
-        <label class="field">Deli date<input id="h-deli" type="date"></label>
-        <label class="field">Storage temperature
-          <select id="h-temp"><option>Dry</option><option>Aircon</option><option>Chilled</option><option>Frozen</option><option>Ambient</option></select>
-        </label>
-      </div>
-      <datalist id="remark-opts">
-        <option>1st Time Delivery</option><option>2nd Time Delivery</option><option>3rd Time Delivery</option><option>Final Delivery</option><option>Full Delivery</option>
-      </datalist>
-      <div class="tbl-wrap">
-        <table class="tbl pl">
-          <thead><tr>
-            <th style="width:120px">SAP code</th><th>Descriptions</th><th style="width:90px">Packing size</th>
-            <th style="width:140px">MFG date</th><th style="width:140px">EXP date</th>
-            <th class="num" style="width:95px">Qty (ctn)</th><th class="num" style="width:105px" title="Only the loose pieces of a part carton">Qty (pcs)<br><small class="th-note">loose pcs</small></th>
-            <th style="width:130px">Remarks</th><th style="width:44px"></th>
-          </tr></thead>
-          <tbody id="pl-rows"></tbody>
-          <tfoot><tr>
-            <td colspan="5">Grand total</td>
-            <td class="num" id="tot-ctn">0</td><td class="num" id="tot-pcs">0</td><td colspan="2"></td>
-          </tr></tfoot>
-        </table>
-      </div>
-      <div class="actions">
-        <button class="btn-ghost" id="btn-add">+ Add row</button>
-        <label class="override hidden" id="override-wrap"><input type="checkbox" id="override"> Validation has failures. I have reviewed them and want to generate anyway.</label>
-        <span class="grow"></span>
-        <button class="btn-ghost btn-mail" id="btn-mail" title="Send email: the packing list Excel is attached - no need to generate it first">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/></svg>
-          Send email
-        </button>
-        <button class="btn-primary" id="btn-gen">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
-          Generate packing list Excel
-        </button>
-      </div>
-    </section>
   </section>
 
   <!-- ===================== DELIVERY CHECK ===================== -->
@@ -182,12 +127,13 @@
     <div class="review-bar hidden" id="del-review"></div>
     <div class="hero-title upload-only">
       <h2>Delivery <span class="grad">check</span></h2>
-      <p>First the supplier invoice and the deli note are compared on every item. Then the delivered quantities (deli note) are deducted from the purchase order, also for a partial delivery, so the progress grows with every delivery until the PO reaches 100%.</p>
+      <p>First the supplier invoice and the deli note are compared on every item. Then the delivered quantities (deli note) are deducted from the purchase order, also for a partial delivery, so the progress grows with every delivery until the PO reaches 100%. The packing list to WH is made from the deli notes, with their MFG/EXP dates.</p>
     </div>
     <ol class="flow upload-only reveal" aria-label="How the delivery check works">
       <li style="--i:0"><b>1</b><span><strong>Invoice <i>⇄</i> Deli note</strong><small>description &amp; quantity compared</small></span></li>
       <li style="--i:1"><b>2</b><span><strong>Deduct from PO</strong><small>the delivered quantity</small></span></li>
-      <li style="--i:2"><b>3</b><span><strong>Next delivery</strong><small>until the PO reaches 100%</small></span></li>
+      <li style="--i:2"><b>3</b><span><strong>Packing list</strong><small>from the deli notes, to WH</small></span></li>
+      <li style="--i:3"><b>4</b><span><strong>Next delivery</strong><small>until the PO reaches 100%</small></span></li>
     </ol>
     <div class="glass card upload-only reveal">
       <div class="seg" id="po-mode">
@@ -235,13 +181,62 @@
       </div>
     </div>
     <div id="del-results"></div>
+
+    <!-- Packing list (to WH): from this delivery's deli notes - one row per item and MFG/EXP batch -->
+    <section class="glass card hidden" id="pl">
+      <h3 class="sec">
+        <span class="doc-ico do"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/></svg></span>
+        Packing list (to WH) <small id="pl-saved"></small>
+      </h3>
+      <div class="pl-head">
+        <label class="field">Supplier name<input id="h-supplier"></label>
+        <label class="field">PO No.<input id="h-po"></label>
+        <label class="field">SAP PO No.<input id="h-sappo"></label>
+        <label class="field">Remark<input id="h-remark" list="remark-opts" placeholder="e.g. 1st Time Delivery"></label>
+        <label class="field">Deli date<input id="h-deli" type="date"></label>
+        <label class="field">Storage temperature
+          <select id="h-temp"><option>Dry</option><option>Aircon</option><option>Chilled</option><option>Frozen</option><option>Ambient</option></select>
+        </label>
+      </div>
+      <datalist id="remark-opts">
+        <option>1st Time Delivery</option><option>2nd Time Delivery</option><option>3rd Time Delivery</option><option>Final Delivery</option><option>Full Delivery</option>
+      </datalist>
+      <div class="tbl-wrap">
+        <table class="tbl pl">
+          <thead><tr>
+            <th style="width:120px">SAP code</th><th>Descriptions</th><th style="width:90px">Packing size</th>
+            <th style="width:140px">MFG date</th><th style="width:140px">EXP date</th>
+            <th class="num" style="width:95px">Qty (ctn)</th><th class="num" style="width:105px" title="Only the loose pieces of a part carton">Qty (pcs)<br><small class="th-note">loose pcs</small></th>
+            <th style="width:130px">Remarks</th><th style="width:44px"></th>
+          </tr></thead>
+          <tbody id="pl-rows"></tbody>
+          <tfoot><tr>
+            <td colspan="5">Grand total</td>
+            <td class="num" id="tot-ctn">0</td><td class="num" id="tot-pcs">0</td><td colspan="2"></td>
+          </tr></tfoot>
+        </table>
+      </div>
+      <div class="actions">
+        <button class="btn-ghost" id="btn-add">+ Add row</button>
+        <label class="override hidden" id="override-wrap"><input type="checkbox" id="override"> Validation has failures. I have reviewed them and want to generate anyway.</label>
+        <span class="grow"></span>
+        <button class="btn-ghost btn-mail" id="btn-mail" title="Send email: the packing list Excel is attached - no need to generate it first">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/></svg>
+          Send email
+        </button>
+        <button class="btn-primary" id="btn-gen">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+          Generate packing list Excel
+        </button>
+      </div>
+    </section>
   </section>
 
   <!-- ===================== HISTORY ===================== -->
   <section class="view" id="view-history">
     <div class="hero-title">
       <h2>Check <span class="grad">history</span></h2>
-      <p>Every invoice check and delivery check, saved automatically. Open one to review it, re-download its packing list, or compare later checks against it.</p>
+      <p>Every invoice check and delivery check, saved automatically. Open one to review it, re-download a delivery's packing list, or compare later checks against it.</p>
     </div>
     <div class="glass card toolbar reveal">
       <div class="search">
@@ -342,6 +337,6 @@
 </dialog>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=21"></script>
+<script src="/static/app.js?v=22"></script>
 </body>
 </html>

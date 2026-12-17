@@ -12,7 +12,39 @@ from . import db
 from .master_data import similarity
 from .schemas import DeliveryOrder, Invoice, LineMatch, PurchaseOrder
 from .validation import (_alnum, _check, _fmt_num, _norm_uom, _num, _worst, invoice_label, item_key,
-                         pcs_per_carton, qty_in, unit_values)
+                         pcs_per_carton, qty_in, rows_from_deli_notes, unit_values)
+
+PL_FIELDS = ("sap_code", "description", "packing_size", "mfg_date", "exp_date", "qty_ctn", "qty_pcs", "remarks",
+             "pcs_per_ctn")
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def packing_list_draft(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List[LineMatch]], master,
+                       report: Dict[str, Any], invoices: Optional[List[Invoice]] = None) -> Dict[str, Any]:
+    """The packing list to WH for this delivery, from its deli notes (what arrived).
+
+    One row per PO item and MFG/EXP batch with that batch's quantity (whole cartons + loose pcs). The header takes
+    the deli note date, the storage temperature from the master data, and a remark from the delivery count
+    ("1st Time Delivery", ... "Final Delivery" when the PO is complete, "Full Delivery" when one delivery did it).
+    """
+    built = rows_from_deli_notes(po, dos, matches, master)
+    lines = [{k: r.get(k) for k in PL_FIELDS} for r in built["rows"]]
+    storage = "Dry"
+    if master is not None and built["rows"]:
+        temp, _ = master.storage_temperature(sorted({r["po_index"] for r in built["rows"]}))
+        storage = temp or storage
+    dates = sorted(d.do_date for d in dos if d.do_date)
+    n = len(report.get("previous_dos") or []) + 1
+    complete = (report.get("progress") or 0) >= 100
+    remark = ("Full Delivery" if n == 1 else "Final Delivery") if complete else f"{_ordinal(n)} Time Delivery"
+    supplier = po.supplier_name or next((d.supplier_name for d in dos if d.supplier_name), None) \
+        or next((i.supplier_name for i in invoices or [] if i.supplier_name), None) or ""
+    return {"header": {"supplier_name": supplier, "po_no": po.po_no or "", "sap_po_no": po.sap_po_no or "",
+                       "remark": remark, "deli_date": dates[-1] if dates else "", "storage_temperature": storage},
+            "lines": lines}
 
 EPS = 1e-6
 ITEM_STATUS = {"over": "fail", "complete": "pass", "partial": "info", "open": "info", "unknown": "warn"}

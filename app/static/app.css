@@ -234,13 +234,6 @@ h3.sec small { color: var(--dim); font-weight: 500; font-size: 12px; }
 .eyebrow { font: 600 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--dim); margin-bottom: 4px; }
 
 /* ---------- setup ---------- */
-/* ---------- Packing list: Add deli note (MFG/EXP dates per batch) ---------- */
-.pl-dn-btn { padding: 9px 15px; font-size: 13px; }
-.pl-dn-btn.busy svg { animation: dnPulse 1s ease-in-out infinite; }
-@keyframes dnPulse { 50% { transform: translateY(-2px); opacity: .55; } }
-.pl-dn-status { font-size: 12px; font-weight: 600; color: var(--pass-ink-2); max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pl-dn-status:empty { display: none; }
-
 /* ---------- Send the packing list by email ---------- */
 .btn-mail { padding: 13px 20px; font-size: 14px; border-radius: 14px; }
 .mail-dlg { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; overflow: auto; color: var(--ink);

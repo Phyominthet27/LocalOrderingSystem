@@ -193,10 +193,10 @@ function setReview(sel, view, review, kind) {
 
 function resetView(kind) {
   if (kind === "invoice") {
-    $("#inv-results").innerHTML = ""; $("#pl").classList.add("hidden"); inv.data = null;
+    $("#inv-results").innerHTML = ""; inv.data = null;
     setReview("#inv-review", "#view-invoice", null);
   } else {
-    $("#del-results").innerHTML = ""; dl.data = null;
+    $("#del-results").innerHTML = ""; $("#pl").classList.add("hidden"); dl.data = null;
     setReview("#del-review", "#view-delivery", null);
   }
   window.scrollTo({ top: 0, behavior: REDUCED ? "auto" : "smooth" });
@@ -592,7 +592,6 @@ function renderInvoice(data, review = null) {
       <tbody>${report.lines.map((l, i) => lineRow(l, i, multi)).join("")}</tbody></table></div></div>
     ${outstanding}`;
   animateIn(box);
-  fillPackingList(data);
   if (!review) {
     if (report.overall === "pass") confetti();
     setTimeout(() => box.firstElementChild?.scrollIntoView({ behavior: REDUCED ? "auto" : "smooth", block: "start" }), 120);
@@ -631,7 +630,6 @@ function fillPackingList(data) {
   $("#pl-rows").innerHTML = "";
   pl.lines.forEach(addRow);
   totals();
-  resetDeliNoteState();
   $("#override-wrap").classList.toggle("hidden", data.report.overall !== "fail");
   $("#override").checked = false;
   $("#pl-saved").textContent = data.packing_list_at ? `last generated ${fmtDateTime(data.packing_list_at)}` : "";
@@ -702,77 +700,10 @@ function totals() {
 }
 $("#btn-add").addEventListener("click", () => addRow());
 
-/* ---------------------------------------------------------------- Packing list: MFG/EXP dates from deli notes */
-// Upload one or more deli notes (PDF, photo or Excel/CSV). Each item on them gets one row per MFG/EXP batch with
-// that batch's quantity; items not on the deli notes keep their rows; remarks typed earlier are kept. Undo restores.
-let plUndo = null;
-const DN_FILES = /\.(pdf|png|jpe?g|webp|xlsx|xlsm|csv)$/i;
-function resetDeliNoteState() { plUndo = null; $("#pl-dn-undo").classList.add("hidden"); $("#pl-dn-status").textContent = ""; }
-function setPackingRows(rows) { $("#pl-rows").innerHTML = ""; rows.forEach(addRow); totals(); }
-$("#btn-pl-dn").addEventListener("click", () => {
-  if (!inv.data?.po) { toast("Run or open an invoice check first", "warn"); return; }
-  $("#pl-dn-file").click();
-});
-$("#pl-dn-file").addEventListener("change", async (e) => {
-  const files = [...e.target.files];
-  e.target.value = "";
-  if (!files.length) return;
-  const bad = files.filter((f) => !DN_FILES.test(f.name));
-  if (bad.length) { toast(`Not a PDF, photo or Excel/CSV file: ${bad.map((f) => f.name).join(", ")}`, "fail", 7000); return; }
-  const fd = new FormData();
-  files.forEach((f) => fd.append("do_files", f));
-  fd.append("po_json", JSON.stringify(inv.data.po));
-  const btn = $("#btn-pl-dn");
-  btn.disabled = true; btn.classList.add("busy");
-  $("#pl-dn-text").textContent = `AI is reading ${files.length} deli note${files.length > 1 ? "s" : ""}…`;
-  try { applyDeliNoteRows(await api.form("/api/packing-list/deli-notes", fd)); }
-  catch (err) { toast(err.message, "fail", 8000); }
-  finally { btn.disabled = false; btn.classList.remove("busy"); $("#pl-dn-text").textContent = "Add deli note"; }
-});
-function applyDeliNoteRows(r) {
-  const notes = r.deli_notes.filter((d) => !d.skipped).map((d) => d.do_no).join(", ");
-  const twice = r.deli_notes.filter((d) => d.skipped);
-  if (twice.length) toast(`${twice.map((d) => d.file || d.do_no).join(", ")}: same deli note number as another file - counted once`, "info", 8000);
-  const dated = new Set(r.items.filter((i) => i.dated).map((i) => i.po_index));
-  const newRows = r.rows.filter((x) => dated.has(x.po_index));
-  if (r.unmatched.length) toast(`${r.unmatched.length} deli note line(s) not on this PO: ${r.unmatched.map((u) => u.description).join(", ")}`, "warn", 9000);
-  if (!newRows.length) {
-    toast(r.rows.length ? `No MFG/EXP dates found on ${notes} - rows not changed` : `None of the PO items were found on ${notes}`, "warn", 8000);
-    return;
-  }
-  const keyOf = (x) => (x.sap_code || x.description || "").trim().toLowerCase();
-  const byKey = new Map();
-  newRows.forEach((x) => { const k = keyOf(x); if (!byKey.has(k)) byKey.set(k, []); byKey.get(k).push(x); });
-  const before = readRows(), out = [], done = new Set();
-  for (const row of before) {                                  // keep the table's order
-    const k = keyOf(row);
-    if (!byKey.has(k)) { out.push(row); continue; }
-    if (done.has(k)) continue;                                 // the item's other old rows are replaced too
-    done.add(k);
-    const remarks = [...new Set(before.filter((o) => keyOf(o) === k && o.remarks).map((o) => o.remarks))].join("; ");
-    byKey.get(k).forEach((x, i) => out.push({ ...x, remarks: i === 0 ? remarks : "" }));
-  }
-  for (const [k, list] of byKey) if (!done.has(k)) out.push(...list);   // items only on the deli notes
-  plUndo = before;
-  setPackingRows(out);
-  $("#pl-dn-status").textContent = `Dates from ${notes}`;
-  $("#pl-dn-undo").classList.remove("hidden");
-  const several = [...byKey.values()].filter((l) => l.length > 1).length;
-  const noDates = r.items.filter((i) => !i.dated).map((i) => i.description);
-  toast(`MFG/EXP dates filled for ${byKey.size} item${byKey.size > 1 ? "s" : ""} from ${notes}` +
-        (several ? ` · ${several} in several batches (one row each)` : ""), "pass", 8000);
-  if (noDates.length) toast(`No dates on the deli note for: ${noDates.join(", ")} - those rows were kept`, "warn", 9000);
-}
-$("#pl-dn-undo").addEventListener("click", () => {
-  if (!plUndo) return;
-  setPackingRows(plUndo);
-  resetDeliNoteState();
-  toast("Packing list rows put back as they were", "info");
-});
 // The packing list as on screen (header + rows), after the same warnings for Generate and Send email;
 // null when the user stops at a warning. `verb` completes "... to generate anyway" / "Generate anyway?".
 function packingListRequest(verb) {
-  if (inv.data && inv.data.report.overall === "fail" && !$("#override").checked) {
+  if (dl.data && dl.data.report.overall === "fail" && !$("#override").checked) {
     toast(`Validation failed. Fix the discrepancies, or tick the confirmation box to ${verb} anyway.`, "warn", 6000);
     $("#override-wrap").animate([{ transform: "translateX(0)" }, { transform: "translateX(-8px)" }, { transform: "translateX(8px)" }, { transform: "translateX(0)" }], { duration: 400 });
     return null;
@@ -784,7 +715,7 @@ function packingListRequest(verb) {
   if (missing && !confirm(`${missing} row(s) are missing MFG/EXP date or quantity. ${Verb} anyway?`)) return null;
   return {
     header: { supplier_name: $("#h-supplier").value, po_no: $("#h-po").value, sap_po_no: $("#h-sappo").value, remark: $("#h-remark").value, deli_date: $("#h-deli").value, storage_temperature: $("#h-temp").value },
-    lines, check_id: inv.data?.check_id ?? null,
+    lines, check_id: dl.data?.check_id ?? null,
   };
 }
 $("#btn-gen").addEventListener("click", async () => {
@@ -801,7 +732,7 @@ $("#btn-gen").addEventListener("click", async () => {
     a.href = URL.createObjectURL(blob); a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     toast(`${name} downloaded${body.check_id ? " and saved to history" : ""}`, "pass");
-    if (body.check_id) { $("#pl-saved").textContent = `last generated ${fmtDateTime(new Date().toISOString())}`; inv.data.packing_list = { header: body.header, lines }; }
+    if (body.check_id) { $("#pl-saved").textContent = `last generated ${fmtDateTime(new Date().toISOString())}`; dl.data.packing_list = { header: body.header, lines }; }
   } catch (e) { toast(e.message, "fail"); } finally { btn.disabled = false; }
 });
 
@@ -860,7 +791,7 @@ $("#mail-form").addEventListener("submit", async (e) => {
     closeMail();
     toast(`Packing list sent to ${r.to.join(", ")}${r.cc.length ? ` · cc ${r.cc.join(", ")}` : ""}`, "pass", 7000);
     const b = mailState.body;
-    if (b.check_id && inv.data) { $("#pl-saved").textContent = `last emailed ${fmtDateTime(new Date().toISOString())}`; inv.data.packing_list = { header: b.header, lines: b.lines }; }
+    if (b.check_id && dl.data) { $("#pl-saved").textContent = `last emailed ${fmtDateTime(new Date().toISOString())}`; dl.data.packing_list = { header: b.header, lines: b.lines }; }
   } catch (err) { mailError(err.message); }
   finally { btn.disabled = !mailState.enabled; btn.classList.remove("sending"); $("#mail-send-text").textContent = "Send"; }
 });
@@ -1109,6 +1040,10 @@ function renderDelivery(data, review = null) {
     ${r.unmatched.length ? `<div class="glass card reveal alarm-card" style="--d:5"><h3 class="sec">Items not on the PO</h3>
       <ul class="checks">${r.unmatched.map((u) => `<li>${badge("fail")}<b>${esc(u.source ? u.source + " " : "")}${esc(u.do_no)}</b><span>${esc(u.description)}: ${fmt(u.qty)} ${esc(u.uom || "")} (${esc(u.reason)})</span></li>`).join("")}</ul></div>` : ""}`;
   animateIn(box);
+  // Packing list to WH: made from this delivery's deli notes (one row per item and MFG/EXP batch).
+  // Delivery checks saved before this have none.
+  if (data.packing_list || r.packing_list_draft?.lines?.length) fillPackingList(data);
+  else $("#pl").classList.add("hidden");
   if (!review) {
     if (r.items.length && st.complete === r.items.length) confetti();
     setTimeout(() => box.firstElementChild?.scrollIntoView({ behavior: REDUCED ? "auto" : "smooth", block: "start" }), 120);
@@ -1194,7 +1129,7 @@ async function openHistory(id) {
       renderInvoice({ check_id: h.id, created_at: h.created_at, po: h.po, invoice: h.docs[0], invoices: h.docs, report: h.report, packing_list: h.packing_list, packing_list_at: h.packing_list_at }, review);
     } else {
       showView("delivery");
-      renderDelivery({ check_id: h.id, created_at: h.created_at, po: h.po, dos: h.docs, report: h.report }, review);
+      renderDelivery({ check_id: h.id, created_at: h.created_at, po: h.po, dos: h.docs, report: h.report, packing_list: h.packing_list, packing_list_at: h.packing_list_at }, review);
     }
   } catch (e) { toast(e.message, "fail"); }
 }

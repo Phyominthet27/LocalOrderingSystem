@@ -988,23 +988,39 @@ def test_packing_list_rows_from_deli_notes_one_row_per_batch():
     assert [(i["sap_code"], i["batches"], i["dated"]) for i in r["items"]] == [("4001111002", 2, True),
                                                                                ("4001111003", 1, True)]
     assert r["deli_notes"][0]["do_no"] == "DO-BATCH" and r["deli_notes"][0]["dated"] == 3 and not r["unmatched"]
+    # the same deli note again (e.g. its PDF and its Excel) counts once
+    twice = rows_from_deli_notes(po, [do, do], [asyncio.run(mock_ai.match_lines(po, do))] * 2)
+    assert [x["qty_ctn"] for x in twice["rows"]] == [70, 40, 40] and twice["deli_notes"][1]["skipped"]
 
 
-def test_packing_list_deli_note_upload_endpoint():
+def test_delivery_check_makes_the_packing_list_from_the_deli_notes():
     client = TestClient(app, client=LOCAL)
-    po = asyncio.run(mock_ai.extract_po(""))
-    files = [("do_files", ("DO-batch.pdf", b"%PDF-1")), ("do_files", ("DO-batch copy.pdf", b"%PDF-1")),  # same file twice
-             ("do_files", ("DO-batch.xlsx", b"PK-excel"))]
-    r = client.post("/api/packing-list/deli-notes", data={"po_json": po.model_dump_json()}, files=files)
+    for h in client.get("/api/history?kind=delivery").json():            # this PO starts with no deliveries
+        client.delete(f"/api/history/{h['id']}")
+    po_id = client.post("/api/check", files={"po_file": ("po.xlsx", _xlsx_bytes()),
+                                             "invoice_files": ("x.pdf", b"%PDF-x")}).json()["check_id"]
+    r = client.post("/api/delivery-check", data={"po_check_id": str(po_id), "include_history": "true"},
+                    files=[("invoice_files", ("x.pdf", b"%PDF-i")), ("do_files", ("DO-batch.pdf", b"%PDF-d")),
+                           ("do_files", ("DO-batch.xlsx", b"PK-excel"))])     # its Excel too: same deli note number
     assert r.status_code == 200, r.text
-    body = r.json()
-    assert len(body["deli_notes"]) == 2                     # the identical copy was read once
-    assert body["deli_notes"][1]["skipped"]                 # its Excel has the same deli note number: counted once
-    assert [x["qty_ctn"] for x in body["rows"]] == [70, 40, 40]
-    assert {x["mfg_date"] for x in body["rows"]} == {"2026-10-16", "2026-10-20", "2026-10-18"}
-    r = client.post("/api/packing-list/deli-notes", data={"po_json": "not json"}, files=files[:1])
-    assert r.status_code == 400
+    check_id, pl = r.json()["check_id"], r.json()["report"]["packing_list_draft"]
+    assert pl["header"] == {"supplier_name": "Honesty", "po_no": "HS261002", "sap_po_no": "22581",
+                            "remark": "1st Time Delivery", "deli_date": "2026-11-05", "storage_temperature": "Dry"}
+    rows = [(l["sap_code"], l["mfg_date"], l["exp_date"], l["qty_ctn"], l["qty_pcs"]) for l in pl["lines"]]
+    assert rows == [("4001111002", "2026-10-16", "2027-04-16", 70, None),   # BBQ batch 1
+                    ("4001111002", "2026-10-20", "2027-04-20", 40, None),   # BBQ batch 2
+                    ("4001111003", "2026-10-18", "2027-04-18", 40, 30)]     # 2,430 PCS = 40 CTN + 30 PCS
+    saved = client.get(f"/api/history/{check_id}").json()
+    assert saved["report"]["packing_list_draft"]["lines"] == pl["lines"]
+    r = client.post("/api/packing-list", json={"header": pl["header"], "lines": pl["lines"], "check_id": check_id})
+    assert r.status_code == 200 and r.content[:2] == b"PK"
+    assert client.get(f"/api/history/{check_id}").json()["packing_list"]["lines"][1]["mfg_date"] == "2026-10-20"
 
+
+def test_delivery_remark_from_the_delivery_count():
+    from app.delivery import _ordinal
+    assert [_ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 23)] == \
+        ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd"]
 
 def test_excel_and_csv_deli_notes_are_read_as_cell_text():
     from app import ai
