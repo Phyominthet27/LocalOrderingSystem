@@ -13,6 +13,10 @@ A web app for the Order Management team. It checks a **Purchase Order (Excel)** 
 3. **Review and generate**: the packing list is pre-filled (SAP code and SAP description from the PO,
    MFG/EXP dates and cartons from the invoice, pcs = ctn × pack size). The user edits it, then downloads the Excel file.
    If any check **fails**, the user must tick a confirmation box before generating.
+   **Add deli note** (top right of the packing list): upload one or more deli notes (PDF, photo or Excel/CSV). The AI
+   reads them and each item on them gets **one row per MFG/EXP batch** with that batch's quantity (whole cartons +
+   loose pcs). Items not on the deli notes keep their rows, remarks typed earlier are kept, the same deli note number
+   twice (e.g. its PDF and its Excel) counts once, and **Undo** puts the rows back.
 4. **Send email** (next to Generate): enter **To** and **CC** (several addresses with commas), check the subject and
    message, and click **Send**. The server makes the Excel from the table on screen and attaches it, so nobody has to
    generate it first. Replies go to the signed-in user's email; the last To/CC are remembered in that browser.
@@ -62,6 +66,7 @@ shown with a **red remark** and counted as "Unusual prices". Prices are compared
 
 ### Delivery Check (modules 5 and 7)
 Upload the PO (or pick a PO already saved in History), the **supplier invoice** and the **deli note** of a delivery.
+Deli notes can be PDF, photos or **Excel/CSV** files.
 1. **Invoice ⇄ deli note**: for every item the product and the quantity are compared (converted with pieces per
    carton when one is in PCS and the other in CTN). A quantity printed **without a unit** is read as PCS or CTN from
    evidence: its price is the PO price per PCS/CTN, it equals the other document, the master data's

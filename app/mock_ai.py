@@ -11,6 +11,7 @@ Invoice file names pick the demo data:
 - "DO-001" etc -> the invoice for that demo deli note (add "short" for 200 pcs less seaweed than delivered,
                   "unitmix" for seaweed written as 20 cartons without a unit while the deli note says 1,200 PCS)
 - anything else -> invoice INV-2611-0457
+Deli note file names: "batch" -> a deli note with MFG/EXP dates (BBQ in two batches); others mirror DO-001 etc.
 """
 import re
 from typing import List
@@ -103,6 +104,17 @@ async def extract_invoice(filename: str, data: bytes) -> Invoice:
 
 async def extract_delivery_order(filename: str, data: bytes) -> DeliveryOrder:
     stem = filename.rsplit(".", 1)[0]
+    if "batch" in stem.lower():  # a deli note with MFG/EXP dates: BBQ in two batches, seaweed in one
+        return DeliveryOrder(
+            supplier_name="Honesty Trading Co., Ltd", do_no=stem.upper(), do_date="2026-11-05", po_reference="HS261002",
+            source_file=filename, lines=[
+                DeliveryOrderLine(description="Moshi BBQ Original Chips 65g", qty=70, uom="CTN", qty_ctn=70,
+                                  mfg_date="2026-10-16", exp_date="2027-04-16", batch_no="B1016"),
+                DeliveryOrderLine(description="Moshi BBQ Original Chips 65g", qty=40, uom="CTN", qty_ctn=40,
+                                  mfg_date="2026-10-20", exp_date="2027-04-20", batch_no="B1020"),
+                DeliveryOrderLine(description="Moshi Seaweed Chips 65g", qty=2430, uom="PCS", qty_pcs=2430,
+                                  mfg_date="2026-10-18", exp_date="2027-04-18"),
+            ])
     first = "1" in stem
     return DeliveryOrder(
         supplier_name="Honesty Trading Co., Ltd", do_no=stem.upper(), do_date="2026-11-05" if first else "2026-11-12",

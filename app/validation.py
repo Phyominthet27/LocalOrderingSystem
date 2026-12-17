@@ -583,6 +583,85 @@ def validate(po: PurchaseOrder, invoices, matches: List[LineMatch], master=None,
     return report
 
 
+def rows_from_deli_notes(po: PurchaseOrder, dos: list, matches: List[List[LineMatch]], master=None) -> Dict[str, Any]:
+    """Packing list rows from deli notes: one row per PO item and MFG/EXP batch, with that batch's quantity.
+
+    Quantities follow the packing list rule (whole cartons + loose pieces of a part carton). Pieces per carton come
+    from the master data PcsPerCtn, else the packing size. A quantity printed without a unit is taken in the master
+    data's "UOM in Deli Note/Invoice", else in the PO line's unit.
+    """
+    groups: Dict[tuple, Dict[str, Any]] = {}
+    unmatched: List[Dict[str, Any]] = []
+    notes: List[Dict[str, Any]] = []
+    seen_numbers: set = set()
+    for d_idx, (do, do_matches) in enumerate(zip(dos, matches)):
+        do_id = do.do_no or do.source_file or f"Deli note {d_idx + 1}"
+        by_line = {m.invoice_index: m for m in do_matches}
+        info = {"do_no": do_id, "file": do.source_file, "lines": len(do.lines), "matched": 0, "dated": 0,
+                "skipped": False}
+        number = _alnum(do.do_no)
+        if number and number in seen_numbers:    # the same deli note again (e.g. its PDF and its Excel): count once
+            info["skipped"] = True
+            notes.append(info)
+            continue
+        if number:
+            seen_numbers.add(number)
+        for i, dl in enumerate(do.lines):
+            m = by_line.get(i)
+            p = m.po_index if m else None
+            if p is None or not 0 <= p < len(po.lines):
+                unmatched.append({"do_no": do_id, "description": dl.description, "qty": dl.qty, "uom": dl.uom})
+                continue
+            po_line = po.lines[p]
+            mrow = master.row(p) if master is not None else None
+            pack = pack_of(mrow) or pcs_per_carton(po_line.packing_size) or pcs_per_carton(dl.packing_size)
+            line, _ = _split_mixed_qty(dl, pack)                   # "2 ctn + 20 pcs" on one line = one total
+            vals = unit_values(line)
+            pcs, ctn = vals["PCS"]["qty"], vals["CTN"]["qty"]
+            if pcs is None and ctn is None:                        # no PCS/CTN printed
+                raw = vals.get("?", {}).get("qty")
+                unit = _norm_uom((mrow or {}).get("invoice_uom"))
+                if unit not in ("PCS", "CTN"):
+                    po_u = _norm_uom(po_line.uom)
+                    unit = po_u if po_u in ("PCS", "CTN") else ("PCS" if po_line.qty_pcs is not None else "CTN")
+                pcs, ctn = (raw, None) if unit == "PCS" else (None, raw)
+            if pcs is None and ctn is None:
+                continue
+            info["matched"] += 1
+            info["dated"] += bool(dl.mfg_date or dl.exp_date)
+            g = groups.setdefault((p, dl.mfg_date or "", dl.exp_date or ""),
+                                  {"pack": pack, "total_pcs": 0.0, "ctn": 0.0, "pcs": 0.0, "dos": [], "batches": []})
+            if pack:
+                g["total_pcs"] += pcs if pcs is not None else ctn * pack
+            else:
+                g["ctn"] += ctn or 0
+                g["pcs"] += pcs or 0
+            if do_id not in g["dos"]:
+                g["dos"].append(do_id)
+            if dl.batch_no and dl.batch_no not in g["batches"]:
+                g["batches"].append(dl.batch_no)
+        notes.append(info)
+
+    rows: List[Dict[str, Any]] = []
+    items: Dict[int, Dict[str, Any]] = {}
+    for (p, mfg, exp), g in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+        po_line = po.lines[p]
+        mrow = master.row(p) if master is not None else None
+        if g["pack"]:
+            qty_ctn, qty_pcs = packing_qty({"pcs": g["total_pcs"]}, g["pack"])
+        else:
+            qty_ctn, qty_pcs = _num(g["ctn"]) or None, _num(g["pcs"]) or None
+        rows.append({"po_index": p, "sap_code": po_line.sap_code or (mrow or {}).get("sap_code") or "",
+                     "description": po_line.description, "packing_size": po_line.packing_size or "",
+                     "mfg_date": mfg or None, "exp_date": exp or None, "qty_ctn": qty_ctn, "qty_pcs": qty_pcs,
+                     "remarks": "", "pcs_per_ctn": g["pack"], "deli_notes": g["dos"], "batch_no": ", ".join(g["batches"])})
+        it = items.setdefault(p, {"po_index": p, "sap_code": rows[-1]["sap_code"], "description": po_line.description,
+                                  "batches": 0, "dated": False})
+        it["batches"] += 1
+        it["dated"] = it["dated"] or bool(mfg or exp)
+    return {"rows": rows, "items": list(items.values()), "deli_notes": notes, "unmatched": unmatched}
+
+
 def _header_checks(po: PurchaseOrder, invoice: Invoice) -> List[Dict[str, str]]:
     header: List[Dict[str, str]] = []
 

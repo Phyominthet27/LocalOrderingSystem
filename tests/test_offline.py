@@ -971,3 +971,54 @@ def test_email_reply_goes_to_the_signed_in_user(monkeypatch, tmp_path):
     msg, _ = FakeSMTP.sent[0]
     assert msg["Reply-To"] == "aye@pahtama.com"
     assert "Sent by Aye Aye from Local Order Verification" in msg.get_body(preferencelist=("plain",)).get_content()
+
+
+# ---------------------------------------------------------------- packing list: MFG/EXP dates from deli notes
+
+def test_packing_list_rows_from_deli_notes_one_row_per_batch():
+    from app.validation import rows_from_deli_notes
+    po = asyncio.run(mock_ai.extract_po(""))
+    do = asyncio.run(mock_ai.extract_delivery_order("DO-batch.pdf", b""))
+    r = rows_from_deli_notes(po, [do], [asyncio.run(mock_ai.match_lines(po, do))])
+    rows = [(x["sap_code"], x["mfg_date"], x["exp_date"], x["qty_ctn"], x["qty_pcs"]) for x in r["rows"]]
+    assert rows == [("4001111002", "2026-10-16", "2027-04-16", 70, None),       # BBQ batch 1: 70 CTN
+                    ("4001111002", "2026-10-20", "2027-04-20", 40, None),       # BBQ batch 2: 40 CTN
+                    ("4001111003", "2026-10-18", "2027-04-18", 40, 30)]         # 2,430 PCS at 60/ctn = 40 CTN + 30 PCS
+    assert r["rows"][0]["description"] == po.lines[0].description and r["rows"][0]["pcs_per_ctn"] == 60
+    assert [(i["sap_code"], i["batches"], i["dated"]) for i in r["items"]] == [("4001111002", 2, True),
+                                                                               ("4001111003", 1, True)]
+    assert r["deli_notes"][0]["do_no"] == "DO-BATCH" and r["deli_notes"][0]["dated"] == 3 and not r["unmatched"]
+
+
+def test_packing_list_deli_note_upload_endpoint():
+    client = TestClient(app, client=LOCAL)
+    po = asyncio.run(mock_ai.extract_po(""))
+    files = [("do_files", ("DO-batch.pdf", b"%PDF-1")), ("do_files", ("DO-batch copy.pdf", b"%PDF-1")),  # same file twice
+             ("do_files", ("DO-batch.xlsx", b"PK-excel"))]
+    r = client.post("/api/packing-list/deli-notes", data={"po_json": po.model_dump_json()}, files=files)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["deli_notes"]) == 2                     # the identical copy was read once
+    assert body["deli_notes"][1]["skipped"]                 # its Excel has the same deli note number: counted once
+    assert [x["qty_ctn"] for x in body["rows"]] == [70, 40, 40]
+    assert {x["mfg_date"] for x in body["rows"]} == {"2026-10-16", "2026-10-20", "2026-10-18"}
+    r = client.post("/api/packing-list/deli-notes", data={"po_json": "not json"}, files=files[:1])
+    assert r.status_code == 400
+
+
+def test_excel_and_csv_deli_notes_are_read_as_cell_text():
+    from app import ai
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Item", "Qty", "Unit", "MFG", "EXP"])
+    ws.append(["Moshi BBQ 65g", 70, "CTN", "2026-10-16", "2027-04-16"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    block = ai._doc_block("DO-0612.xlsx", buf.getvalue(), "Delivery order")
+    assert block["type"] == "text" and "delivery order is a spreadsheet" in block["text"]
+    assert "A2=Moshi BBQ 65g" in block["text"] and "E2=2027-04-16" in block["text"]
+    csv_block = ai._doc_block("DO-0613.csv", b"Item,Qty\nFish sauce,150\n", "Delivery order")
+    assert "C1=Fish sauce" in csv_block["text"] and "C2=150" in csv_block["text"]
+    import pytest
+    with pytest.raises(ValueError, match="PDF, an image .* or an Excel/CSV file"):
+        ai._doc_block("DO-0614.docx", b"x", "Delivery order")

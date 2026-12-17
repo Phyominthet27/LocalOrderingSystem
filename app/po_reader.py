@@ -21,7 +21,8 @@ def _fmt(value) -> str:
     return str(value).replace("\n", " ").strip()
 
 
-def spreadsheet_to_text(filename: str, data: bytes) -> str:
+def spreadsheet_to_text(filename: str, data: bytes, kind: str = "PO") -> str:
+    """Spreadsheet -> cell-coordinate=value text for Claude. `kind` names the document in error messages."""
     name = filename.lower()
     parts = []
     if name.endswith(".csv"):
@@ -37,7 +38,7 @@ def spreadsheet_to_text(filename: str, data: bytes) -> str:
         try:
             wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
         except Exception as e:
-            raise ValueError("Could not open the PO file - is it a valid Excel workbook (and not password-protected)?") from e
+            raise ValueError(f"Could not open the {kind} file - is it a valid Excel workbook (and not password-protected)?") from e
         for ws in wb.worksheets:
             parts.append(f"### Sheet: {ws.title}")
             for r, row in enumerate(ws.iter_rows(values_only=True), start=1):
@@ -53,10 +54,10 @@ def spreadsheet_to_text(filename: str, data: bytes) -> str:
                     break
         out = "\n".join(parts)
     else:
-        raise ValueError("PO file must be .xlsx, .xlsm or .csv (save .xls files as .xlsx first).")
+        raise ValueError(f"{kind} file must be .xlsx, .xlsm or .csv (save .xls files as .xlsx first).")
 
     if len(out) > MAX_CHARS:
-        raise ValueError("PO spreadsheet is too large to check in one pass; please upload only the PO sheet.")
+        raise ValueError(f"{kind} spreadsheet is too large to check in one pass; please upload only the {kind} sheet.")
     if not out.strip():
-        raise ValueError("PO spreadsheet appears to be empty.")
+        raise ValueError(f"{kind} spreadsheet appears to be empty.")
     return out

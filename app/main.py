@@ -27,7 +27,7 @@ else:
 from .packing_list import build_packing_list
 from .po_reader import spreadsheet_to_text
 from .schemas import Invoice, PackingListRequest, PurchaseOrder, ValidateRequest
-from .validation import group_invoices, validate
+from .validation import group_invoices, rows_from_deli_notes, validate
 
 log = logging.getLogger("local_order")
 app = FastAPI(title="Local Order Document Verification")
@@ -278,6 +278,38 @@ def packing_list(req: PackingListRequest):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{name}"'},
     )
+
+
+@app.post("/api/packing-list/deli-notes", dependencies=[need(CHECKS_RUN)])
+async def packing_list_deli_notes(do_files: List[UploadFile] = File(...), po_json: str = Form(...)):
+    """Read deli notes (PDF, photo or Excel/CSV) for the packing list: MFG/EXP dates per item, one row per batch."""
+    try:
+        po = PurchaseOrder.model_validate_json(po_json)
+    except ValueError:
+        raise HTTPException(400, "The purchase order of this check could not be read - run the check again.")
+    if not po.lines:
+        raise HTTPException(400, "This check has no PO lines.")
+    if len(do_files) > config.MAX_DELIVERY_FILES:
+        raise HTTPException(400, f"Upload at most {config.MAX_DELIVERY_FILES} deli notes at a time.")
+    files, seen = [], set()
+    for i, f in enumerate(do_files):
+        data = await _read_upload(f)
+        digest = hashlib.sha1(data).hexdigest()
+        if digest not in seen:                           # the very same file twice: read it once
+            seen.add(digest)
+            files.append((f.filename or f"Deli note {i + 1}.pdf", data))
+    try:
+        dos = list(await asyncio.gather(*[ai.extract_delivery_order(n, b) for n, b in files]))
+        master = master_data.load_context(po, [d.supplier_name for d in dos])
+        hints = master.hints() if master else ""
+        matches = list(await asyncio.gather(*[ai.match_lines(po, d, allow_repeat=True, hints=hints) for d in dos]))
+        if master:
+            matches = [master.refine(m, d) for m, d in zip(matches, dos)]
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ai.AIError as e:
+        raise HTTPException(502, str(e))
+    return rows_from_deli_notes(po, dos, matches, master)
 
 
 class _EmailRequest(BaseModel):

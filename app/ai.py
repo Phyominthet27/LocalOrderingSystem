@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 import anthropic
 
 from . import config
+from .po_reader import spreadsheet_to_text
 from .schemas import DeliveryOrder, Invoice, LineMatch, PurchaseOrder
 
 _client = None
@@ -219,15 +220,24 @@ Extract the PO header and every ordered product line. Ignore subtotal, tax and g
     return PurchaseOrder.model_validate(_clean(data))
 
 
+SPREADSHEETS = (".xlsx", ".xlsm", ".csv")
+
+
 def _doc_block(filename: str, data: bytes, kind: str) -> Dict[str, Any]:
+    """The document for Claude: a PDF, a photo, or an Excel/CSV file given as cell=value text."""
     name = filename.lower()
+    if name.endswith(SPREADSHEETS):
+        text = spreadsheet_to_text(filename, data, kind)
+        return {"type": "text", "text": f"The {kind.lower()} is a spreadsheet, given as cell-coordinate=value pairs "
+                                        f"(one spreadsheet row per line):\n<spreadsheet file=\"{filename}\">\n{text}\n"
+                                        f"</spreadsheet>"}
     b64 = base64.standard_b64encode(data).decode("utf-8")
     if name.endswith(".pdf"):
         return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}}
     if name.endswith((".png", ".jpg", ".jpeg", ".webp")):
         media = "image/png" if name.endswith(".png") else "image/webp" if name.endswith(".webp") else "image/jpeg"
         return {"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}}
-    raise ValueError(f"{kind} '{filename}' must be a PDF or an image (PNG/JPG/WEBP).")
+    raise ValueError(f"{kind} '{filename}' must be a PDF, an image (PNG/JPG/WEBP) or an Excel/CSV file.")
 
 
 async def extract_invoice(filename: str, data: bytes) -> Invoice:
@@ -265,6 +275,9 @@ For each line, set "unclear" true if any value on that line is hard to read and 
 "description" is the product name exactly as printed. If it is not in English, keep the original text and add an
 English translation in square brackets at the end, e.g. "ငါးပိ [fish paste]".
 "item_code" is the supplier's product/item code printed on the line, if any (otherwise "").
+"mfg_date" / "exp_date" are the manufacturing and expiry dates printed for the line, and "batch_no" its batch/lot.
+If a product is delivered in several batches (different MFG/EXP dates or batch numbers), give ONE LINE PER BATCH,
+each with its own quantity and dates.
 Put anything the reviewer should know (stamps, signatures, corrections, damaged/returned goods) in "notes".
 
 {COMMON_RULES}"""
