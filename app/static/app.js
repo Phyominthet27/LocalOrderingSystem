@@ -643,11 +643,11 @@ function addRow(l = {}) {
   tr.innerHTML = `
     <td><input data-k="sap_code" value="${v(l.sap_code)}"></td>
     <td><input data-k="description" value="${v(l.description)}"></td>
-    <td><input data-k="packing_size" value="${v(l.packing_size)}"></td>
+    <td><input data-k="packing_size" class="ctr" value="${v(l.packing_size)}"></td>
     <td><input data-k="mfg_date" type="date" value="${v(l.mfg_date)}"></td>
     <td><input data-k="exp_date" type="date" value="${v(l.exp_date)}"></td>
-    <td><input data-k="qty_ctn" type="number" step="any" min="0" value="${v(l.qty_ctn)}" style="text-align:right"></td>
-    <td><input data-k="qty_pcs" type="number" step="any" min="0" value="${v(l.qty_pcs)}" style="text-align:right"></td>
+    <td><input data-k="qty_ctn" class="ctr" type="number" step="any" min="0" value="${v(l.qty_ctn)}"></td>
+    <td><input data-k="qty_pcs" class="ctr" type="number" step="any" min="0" value="${v(l.qty_pcs)}"></td>
     <td><input data-k="remarks" value="${v(l.remarks)}"></td>
     <td><button class="icon-btn" title="Remove row" aria-label="Remove row">${ICON.trash}</button></td>`;
   tr.querySelector("button").addEventListener("click", () => { tr.style.transition = "opacity .3s, transform .3s"; tr.style.opacity = 0; tr.style.transform = "translateX(30px)"; setTimeout(() => { tr.remove(); totals(); }, 300); });

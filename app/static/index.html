@@ -17,7 +17,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/app.css?v=22">
+<link rel="stylesheet" href="/static/app.css?v=23">
 </head>
 <body>
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -204,15 +204,15 @@
       <div class="tbl-wrap">
         <table class="tbl pl">
           <thead><tr>
-            <th style="width:120px">SAP code</th><th>Descriptions</th><th style="width:90px">Packing size</th>
+            <th style="width:120px">SAP code</th><th>Descriptions</th><th class="ctr" style="width:90px">Packing size</th>
             <th style="width:140px">MFG date</th><th style="width:140px">EXP date</th>
-            <th class="num" style="width:95px">Qty (ctn)</th><th class="num" style="width:105px" title="Only the loose pieces of a part carton">Qty (pcs)<br><small class="th-note">loose pcs</small></th>
+            <th class="ctr" style="width:95px">Qty (ctn)</th><th class="ctr" style="width:105px" title="Only the loose pieces of a part carton">Qty (pcs)<br><small class="th-note">loose pcs</small></th>
             <th style="width:130px">Remarks</th><th style="width:44px"></th>
           </tr></thead>
           <tbody id="pl-rows"></tbody>
           <tfoot><tr>
             <td colspan="5">Grand total</td>
-            <td class="num" id="tot-ctn">0</td><td class="num" id="tot-pcs">0</td><td colspan="2"></td>
+            <td class="num ctr" id="tot-ctn">0</td><td class="num ctr" id="tot-pcs">0</td><td colspan="2"></td>
           </tr></tfoot>
         </table>
       </div>
@@ -337,6 +337,6 @@
 </dialog>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=22"></script>
+<script src="/static/app.js?v=23"></script>
 </body>
 </html>

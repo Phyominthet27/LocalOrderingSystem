@@ -544,6 +544,12 @@ table.prices { min-width: 860px; }
 table.pl { min-width: 1080px; border-spacing: 0 5px; }
 table.pl td { padding: 6px; }
 table.pl input { padding: 8px 9px; }
+/* Packing size and quantities sit in the middle of their column: header, cells and grand total */
+table.pl th.ctr, table.pl td.ctr, table.pl input.ctr { text-align: center; }
+/* No spin arrows on the quantity boxes, so the centred number stays exactly in the middle */
+table.pl input.ctr[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+table.pl input.ctr[type="number"]::-webkit-outer-spin-button,
+table.pl input.ctr[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 table.pl tfoot td { background: rgba(139, 92, 246, .14); font-weight: 700; border-color: rgba(139, 92, 246, .3); }
 .override { display: inline-flex; gap: 10px; align-items: center; color: var(--fail-ink); font-size: 13px; }
 .override input { width: 18px; height: 18px; accent-color: var(--fail); }
