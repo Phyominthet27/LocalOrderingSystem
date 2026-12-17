@@ -11,8 +11,8 @@ from typing import Any, Dict, List, Optional
 from . import db
 from .master_data import similarity
 from .schemas import DeliveryOrder, Invoice, LineMatch, PurchaseOrder
-from .validation import (_alnum, _check, _fmt_num, _norm_uom, _num, _worst, invoice_label, item_key,
-                         pcs_per_carton, qty_in, rows_from_deli_notes, unit_values)
+from .validation import (_alnum, _check, _fmt_num, _norm_uom, _num, _split_mixed_qty, _worst, invoice_label,
+                         item_key, pcs_per_carton, qty_in, rows_from_deli_notes, unit_values)
 
 PL_FIELDS = ("sap_code", "description", "packing_size", "mfg_date", "exp_date", "qty_ctn", "qty_pcs", "remarks",
              "pcs_per_ctn")
@@ -32,6 +32,18 @@ def packing_list_draft(po: PurchaseOrder, dos: List[DeliveryOrder], matches: Lis
     """
     built = rows_from_deli_notes(po, dos, matches, master)
     lines = [{k: r.get(k) for k in PL_FIELDS} for r in built["rows"]]
+    # Remarks printed on the invoice / deli note (e.g. "1.5%, FOC -INV-000307 (12 CTN)") go on the item's first row
+    remark_of: Dict[int, str] = {}
+    for it in report.get("items") or []:
+        text = "; ".join(it.get("doc_remarks") or [])
+        for j in it.get("po_indexes") or [it.get("po_index")]:
+            remark_of[j] = text
+    done: set = set()
+    for r, line in zip(built["rows"], lines):
+        text = remark_of.get(r["po_index"])
+        if text and r["po_index"] not in done:
+            line["remarks"] = text
+            done.add(r["po_index"])
     storage = "Dry"
     if master is not None and built["rows"]:
         temp, _ = master.storage_temperature(sorted({r["po_index"] for r in built["rows"]}))
@@ -124,6 +136,20 @@ def _written(line, unit: str) -> Optional[str]:
     return f"{_fmt_num(raw)} {line.uom}" if line.uom else f"{_fmt_num(raw)} (no unit printed)"
 
 
+def _mixed_written(line) -> str:
+    """Cartons and loose pieces printed on one line: '94 CTN + 9 PCS'."""
+    return f"{_fmt_num(line.qty_ctn)} CTN + {_fmt_num(line.qty_pcs)} PCS"
+
+
+def _qty_label(x: Dict[str, Any], unit: str) -> Optional[str]:
+    """A document line's quantity for a remark: as printed when its unit is printed ('189 PCS')."""
+    if x.get("mixed"):
+        return x["mixed"]
+    if x["printed"] and x["raw"] is not None:
+        return f"{_fmt_num(x['raw'])} {x['printed']}"
+    return f"{_fmt_num(x['qty'])} {unit}" if x["qty"] is not None else None
+
+
 def _unit_mixup(r_inv: Optional[float], r_deli: Optional[float], pack: Optional[float]) -> Optional[tuple]:
     """Invoice and deli note differ: is it the same quantity, one written in PCS and the other in CTN?
 
@@ -180,11 +206,12 @@ def _resolve_units(lines: List[Dict[str, Any]], doc_key: str, doc_name: str, oth
         p = x["pidx"]
         it = items[p]
         cand = {uu: _num(_convert(x["raw"], uu, it["unit"], it["pack"])) for uu in ("PCS", "CTN")}
-        master_unit = _norm_uom(doc_units[p]) if doc_units and p < len(doc_units) else None
+        j = x.get("po_line", p)   # the PO line it was matched to (an item can have several PO lines)
+        master_unit = _norm_uom(doc_units[j]) if doc_units and j < len(doc_units) else None
         total = other_totals.get(p)
         hits = [uu for uu in cand if total is not None and abs(cand[uu] - total) <= 1e-4]
         fits = [uu for uu in cand if it["ordered"] and cand[uu] <= it["ordered"] * 1.1 + EPS]
-        if use_price and (pu := _price_unit(x["line"], po.lines[p], it["pack"])):
+        if use_price and (pu := _price_unit(x["line"], po.lines[j], it["pack"])):
             decided[id(x)] = (pu, f"its price is the PO price per {pu}")
         elif per_item[p] == 1 and len(hits) == 1:
             decided[id(x)] = (hits[0], f"matches the {other_name}")
@@ -231,17 +258,33 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
     pkey = db.po_key(po.po_no, po.sap_po_no)
     po_ids = [x for x in (_alnum(po.po_no), _alnum(po.sap_po_no)) if x]
 
+    # One item per product: PO lines of the same item (e.g. 800 CTN + 12 CTN replacement stock / FOC) are added
+    # together, so the deliveries of that item are deducted from the whole ordered quantity.
     items: List[Dict[str, Any]] = []
+    item_of: List[int] = []   # PO line -> item
     for j, pl in enumerate(po.lines):
         master_pack = packs[j] if packs and j < len(packs) else None
         pack = master_pack or pcs_per_carton(pl.packing_size)
         pack_src = "PcsPerCtn in master data" if master_pack else (f"packing size {pl.packing_size}" if pack else "")
         unit = _line_unit(pl)
         ordered, _, _ = _qty_as(pl, unit, pack)
-        items.append({"po_index": j, "sap_code": pl.sap_code, "description": pl.description,
+        key = item_key(pl.sap_code, pl.description)
+        same = next((k for k, it in enumerate(items) if it["key"] == key), None)
+        if same is not None:
+            it = items[same]
+            q = _convert(ordered, unit, it["unit"], it["pack"] or pack)
+            if ordered is None or q is not None:
+                it["po_indexes"].append(j)
+                it["po_lines"].append({"po_index": j, "ordered": _num(q), "remark": (pl.remark or "").strip()})
+                it["ordered"] = None if it["ordered"] is None or q is None else _num(it["ordered"] + q)
+                item_of.append(same)
+                continue
+        item_of.append(len(items))
+        items.append({"po_index": j, "po_indexes": [j], "sap_code": pl.sap_code, "description": pl.description,
                       "packing_size": pl.packing_size, "pack": pack, "pack_src": pack_src, "unit": unit,
                       "ordered": ordered,
-                      "key": item_key(pl.sap_code, pl.description), "deliveries": []})
+                      "po_lines": [{"po_index": j, "ordered": ordered, "remark": (pl.remark or "").strip()}],
+                      "doc_remarks": [], "key": key, "deliveries": []})
 
     def po_ref_check(ref_text: Optional[str], doc: str) -> Dict[str, str]:
         ref = _alnum(ref_text)
@@ -289,13 +332,16 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
         by_line = {m.invoice_index: m for m in do_matches}
         for i, dl in enumerate(do.lines):
             m = by_line.get(i)
-            pidx = m.po_index if m else None
-            if pidx is None or not 0 <= pidx < len(items):
+            po_line = m.po_index if m else None
+            if po_line is None or not 0 <= po_line < len(po.lines):
                 unmatched.append({"source": "Deli note", "do_no": do_id, "description": dl.description, "qty": dl.qty,
                                   "uom": dl.uom, "reason": m.reason if m else "Not matched"})
                 checks.append(_check("Item", "fail", f"{dl.description}: not on the PO"))
                 continue
+            pidx = item_of[po_line]
             it = items[pidx]
+            src = dl
+            dl, mixed = _split_mixed_qty(src, it["pack"])   # "94 CTN + 9 PCS" on one line = 94.3 CTN
             q, conv, assumed = _qty_as(dl, it["unit"], it["pack"])
             if q is None:
                 checks.append(_check("Quantity", "warn",
@@ -308,9 +354,10 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                 checks.append(_check("Readability", "warn",
                                      f"{dl.description}: AI was not confident reading this line"))
             rep["matched"] += 1
-            do_lines.append({"rep": rep, "do_no": do_id, "do_date": do.do_date, "pidx": pidx, "qty": q, "conv": conv,
-                             "line": dl, "raw": _raw(dl), "printed": _printed_unit(dl), "assumed": assumed,
-                             "written": _written(dl, it["unit"])})
+            do_lines.append({"rep": rep, "do_no": do_id, "do_date": do.do_date, "pidx": pidx, "po_line": po_line,
+                             "qty": q, "conv": conv, "line": dl, "raw": q if mixed else _raw(dl), "printed": _printed_unit(dl),
+                             "assumed": assumed, "mixed": _mixed_written(src) if mixed else None,
+                             "written": _mixed_written(src) if mixed else _written(dl, it["unit"])})
         do_reports.append(rep)
 
     # ---- supplier invoices: lines matched to PO items
@@ -332,24 +379,27 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
             rep = {"invoice_no": label, "invoice_date": inv.invoice_date, "files": inv.source_files,
                    "total": inv.total_amount, "currency": inv.currency, "lines": len(inv.lines), "matched": 0,
                    "checks": checks}
-            for line in inv.lines:
+            for src in inv.lines:
                 i += 1
                 m = by_inv.get(i)
-                pidx = m.po_index if m else None
-                if pidx is None or not 0 <= pidx < len(items):
-                    unmatched.append({"source": "Invoice", "do_no": label, "description": line.description,
-                                      "qty": line.qty, "uom": line.uom, "reason": m.reason if m else "Not matched"})
-                    checks.append(_check("Item", "fail", f"{line.description}: not on the PO"))
+                po_line = m.po_index if m else None
+                if po_line is None or not 0 <= po_line < len(po.lines):
+                    unmatched.append({"source": "Invoice", "do_no": label, "description": src.description,
+                                      "qty": src.qty, "uom": src.uom, "reason": m.reason if m else "Not matched"})
+                    checks.append(_check("Item", "fail", f"{src.description}: not on the PO"))
                     continue
+                pidx = item_of[po_line]
                 it = items[pidx]
+                line, mixed = _split_mixed_qty(src, it["pack"])
                 q, _, assumed = _qty_as(line, it["unit"], it["pack"])
                 if line.unclear:
                     checks.append(_check("Readability", "warn",
                                          f"{line.description}: AI was not confident reading this line"))
                 rep["matched"] += 1
-                inv_lines.append({"label": label, "pidx": pidx, "qty": q, "line": line, "raw": _raw(line),
-                                  "printed": _printed_unit(line), "assumed": assumed,
-                                  "written": _written(line, it["unit"])})
+                inv_lines.append({"label": label, "pidx": pidx, "po_line": po_line, "qty": q, "line": line,
+                                  "raw": q if mixed else _raw(line), "printed": _printed_unit(line), "assumed": assumed,
+                                  "mixed": _mixed_written(src) if mixed else None,
+                                  "written": _mixed_written(src) if mixed else _written(line, it["unit"])})
             rep["status"] = _worst([c["status"] for c in checks])
             inv_reports.append(rep)
         if not invoices:
@@ -379,8 +429,12 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
             iq = sum(x["qty"] for x in ils) if ils and all(x["qty"] is not None for x in ils) else None
             u, pack = it["unit"], it["pack"]
             other_u = "CTN" if u == "PCS" else "PCS"
-            inv_written = " + ".join(x["written"] for x in ils if x["written"]) or None
-            deli_written = " + ".join(x["written"] for x in dls if x["written"]) or None
+            def written(lines):
+                """How the lines print their quantities, when any isn't simply in the PO unit: every part."""
+                if not any(x["written"] for x in lines):
+                    return None
+                return " + ".join(x["written"] or f"{_fmt_num(x['qty'])} {u}" for x in lines)
+            inv_written, deli_written = written(ils), written(dls)
             # The quantity as written (whatever the unit), and whether the document printed no unit at all
             r_inv = sum(x["raw"] for x in ils) if ils and all(x["raw"] is not None for x in ils) else None
             r_deli = sum(x["raw"] for x in dls) if dls and all(x["raw"] is not None for x in dls) else None
@@ -496,7 +550,9 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
                 "pack": it["pack"], "pack_src": it["pack_src"], "invoice_qty": iq, "deli_qty": dq,
                 "invoice_alt": _other_unit(iq, u, it["pack"]), "deli_alt": _other_unit(dq, u, it["pack"]),
                 "invoice_written": inv_written, "deli_written": deli_written,
-                "invoice_desc": [x["line"].description for x in ils], "deli_desc": [x["line"].description for x in dls],
+                "invoice_desc": list(dict.fromkeys(x["line"].description for x in ils)),
+                "deli_desc": list(dict.fromkeys(x["line"].description for x in dls)),
+                "invoice_lines": len(ils), "deli_lines": len(dls),
                 "invoices": sorted({x["label"] for x in ils}), "deli_notes": sorted({x["do_no"] for x in dls}),
                 "state": state, "status": status, "note": note, "desc_state": desc_state, "desc_status": desc_status,
                 "counted": p in counted,
@@ -524,6 +580,24 @@ def build_report(po: PurchaseOrder, dos: List[DeliveryOrder], matches: List[List
         rep.setdefault("status", None)
         if not rep["skipped"]:
             rep["status"] = _worst([c["status"] for c in rep["checks"]])
+
+    # Remarks printed on the invoice / deli note lines (e.g. "1.5%, FOC -INV-000307"), per item. When the item has
+    # several lines on that document the remark is for one part of it, so that part's quantity is added: "(12 CTN)".
+    for lines in (inv_lines, do_lines):
+        for x in lines:
+            text = " ".join((x["line"].remark or "").split())
+            if not text:
+                continue
+            it = items[x["pidx"]]
+            seen_texts = it.setdefault("_remark_texts", set())
+            if text.lower() in seen_texts:
+                continue
+            seen_texts.add(text.lower())
+            parts = sum(1 for y in lines if y["pidx"] == x["pidx"])
+            qty = _qty_label(x, it["unit"]) if parts > 1 else None
+            it["doc_remarks"].append(f"{text} ({qty})" if qty else text)
+    for it in items:
+        it.pop("_remark_texts", None)
 
     # Deliveries saved earlier for this PO (excluding DOs uploaded now)
     previous_dos: Dict[str, Dict[str, Any]] = {}

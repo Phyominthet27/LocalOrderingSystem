@@ -407,6 +407,106 @@ def test_delivery_pcsperctn_of_one_never_converts():
     rep = _fish_paste_delivery(500, "CTN", 170, None, [(17, "CTN")], pack=1)
     assert rep["reconcile"][0]["state"] == "mismatch"
 
+
+def _phwer_htwe():
+    """PH260402-YGN as read from the sample files: the PO orders Spicy 35g as 800 + 12 CTN (1.5% replacement stock)
+    and Classic as 210 + 6.3 CTN (3%); the invoice marks those lines "FOC"; the deli note lists batches."""
+    from app.schemas import DeliveryOrder, DeliveryOrderLine, Invoice, InvoiceLine, LineMatch, POLine, PurchaseOrder
+    bean, spicy, classic = ("Phwer Htwe Pickled Tea with Fried Bean Spicy 90g (1x5packsx16)",
+                            "Phwer Htwe Pickled Tea Spicy 35g (1x30 Streamer)",
+                            "Phwer Htwe Pickeld Tea Leaves Classic 36g (1x10x30)")
+    po = PurchaseOrder(po_no="PH260402-YGN", supplier_name="Phwer Htwe", lines=[
+        POLine(sap_code="4201111005", description=bean, packing_size="80", qty=100, uom="CTN"),
+        POLine(sap_code="4201111007", description=spicy, packing_size="30", qty=800, uom="CTN"),
+        POLine(sap_code="4201111007", description=spicy, packing_size="30", qty=12, uom="CTN",
+               remark="1.5% replacement stock for MKT"),
+        POLine(sap_code="4201111009", description=classic, packing_size="30", qty=210, uom="CTN"),
+        POLine(sap_code="4201111009", description=classic, packing_size="30", qty=6.3, uom="CTN",
+               remark="3% replacement stock for MKT")])
+    inv = Invoice(invoice_no="INV-000307", po_reference="PH260402-YGN", lines=[
+        InvoiceLine(item_code="CL211045", description="Phwar Htwe Pickled Tea Leaves Spicy & Sour", qty=800,
+                    uom="Ctns (1x30 Streamers)", qty_ctn=800),
+        InvoiceLine(item_code="CL211045", description="Phwar Htwe Pickled Tea Leaves Spicy & Sour", qty=12,
+                    uom="Ctns (1x30 Streamers)", qty_ctn=12, remark="1.5%, FOC -INV-000307"),
+        InvoiceLine(item_code="CL211073", description="Phwer Htwe Pickeld Tea Leaves Classic", qty=210,
+                    uom="Ctns (1x10,30)", qty_ctn=210),
+        InvoiceLine(item_code="CL211073", description="Phwer Htwe Pickeld Tea Leaves Classic", qty=189,
+                    uom="Pcs (6.3x30)", qty_pcs=189, remark="3%, FOC -INV-000307"),
+        InvoiceLine(item_code="CL211600", description="Phwar Htwe Pickled Tea Leaves Spicy & Double Fried Bean",
+                    qty=100, uom="Ctns (1x5packsx16)", qty_ctn=100)])
+    dl = lambda name, ctn, mfg, exp, pcs=None: DeliveryOrderLine(  # noqa: E731
+        description=name, qty=ctn, uom="CTN", qty_ctn=ctn, qty_pcs=pcs, mfg_date=mfg, exp_date=exp)
+    do = DeliveryOrder(po_reference="PH260402-YGN", do_date="2026-05-05",
+                       source_file="PG Packing List for PH260402-YGN 5.05.2026.xlsx", lines=[
+        dl("Phwar Htwe Pickled Tea Leaves Spicy & Sour", 509, "2026-05-02", "2027-01-01"),
+        dl("Phwar Htwe Pickled Tea Leaves Spicy & Sour", 303, "2026-05-03", "2027-01-02"),
+        dl("Phwar Htwe Pickled Tea Leaves Spicy & Double Fried Bean +Shwe Ou (1x80)", 100, "2026-05-04", "2026-11-03"),
+        dl("Phwer Htwe Pickeld Tea Leaves Classic", 94, "2026-05-04", "2026-11-03", pcs=9),
+        dl("Phwer Htwe Pickeld Tea Leaves Classic", 65, "2026-05-03", "2026-11-02"),
+        dl("Phwer Htwe Pickeld Tea Leaves Classic", 52, "2026-04-29", "2026-10-28"),
+        dl("Phwer Htwe Pickeld Tea Leaves Classic", 5, "2026-04-26", "2026-10-25")])
+    m = lambda pairs: [LineMatch(invoice_index=i, po_index=j, description_status="similar", reason="")  # noqa: E731
+                       for i, j in enumerate(pairs)]
+    # As matched on the server: the 303 CTN batch went to the 12 CTN FOC line, one Classic batch to the 6.3 line
+    return po, inv, do, m([1, 2, 3, 4, 0]), m([1, 2, 0, 3, 3, 4, 3])
+
+
+def test_delivery_same_item_on_several_po_lines_is_one_row():
+    """Screenshot case: Spicy 35g showed 509 of 800 "in progress" and 303 of 12 "over-delivered" (2,525%)."""
+    from app.delivery import build_report
+    po, inv, do, inv_m, do_m = _phwer_htwe()
+    rep = build_report(po, [do], [do_m], [], [80, 30, 30, 30, 30], invoices=[inv], inv_matches=inv_m)
+    bean, spicy, classic = rep["items"]                     # 5 PO lines, 3 items
+    assert spicy["ordered"] == 812 and spicy["delivered"] == 812 and spicy["state"] == "complete"
+    assert [p["ordered"] for p in spicy["po_lines"]] == [800, 12] and spicy["po_indexes"] == [1, 2]
+    assert spicy["po_lines"][1]["remark"] == "1.5% replacement stock for MKT"
+    # Classic: 210 + 6.3 CTN ordered; 94 CTN + 9 loose PCS + 65 + 52 + 5 delivered = 216.3 CTN
+    assert classic["ordered"] == 216.3 and abs(classic["delivered"] - 216.3) < 1e-6 and classic["state"] == "complete"
+    assert bean["state"] == "complete" and rep["states"]["over"] == 0 and rep["progress"] == 100
+    assert rep["headline"] == "PO fully delivered"
+    # Invoice vs deli note per item: 800 + 12 = 509 + 303; 210 CTN + 189 PCS = the four Classic batches
+    assert [r["state"] for r in rep["reconcile"]] == ["match", "match", "match"]
+    sr, cr = rep["reconcile"][1], rep["reconcile"][2]
+    assert sr["invoice_qty"] == 812 and sr["deli_qty"] == 812 and len(sr["invoice_desc"]) == 1
+    assert cr["invoice_written"] == "210 CTN + 189 PCS" and cr["deli_written"].startswith("94 CTN + 9 PCS + 65 CTN")
+    # Remarks printed on the invoice lines, with the part they are for
+    assert spicy["doc_remarks"] == ["1.5%, FOC -INV-000307 (12 CTN)"]
+    assert classic["doc_remarks"] == ["3%, FOC -INV-000307 (189 PCS)"] and bean["doc_remarks"] == []
+    saved = {}
+    for r in rep["_save_rows"]:
+        saved[r["sap_code"]] = saved.get(r["sap_code"], 0) + r["qty"]
+    assert saved["4201111007"] == 812
+
+
+def test_delivery_packing_list_takes_the_remark_from_the_invoice():
+    from app.delivery import build_report, packing_list_draft
+    po, inv, do, inv_m, do_m = _phwer_htwe()
+    rep = build_report(po, [do], [do_m], [], [80, 30, 30, 30, 30], invoices=[inv], inv_matches=inv_m)
+    pl = packing_list_draft(po, [do], [do_m], None, rep, [inv])
+    assert pl["header"]["remark"] == "Full Delivery" and pl["header"]["deli_date"] == "2026-05-05"
+    rows = [(r["sap_code"], r["mfg_date"], r["qty_ctn"], r["qty_pcs"], r["remarks"]) for r in pl["lines"]]
+    assert rows == [
+        ("4201111005", "2026-05-04", 100, None, ""),
+        ("4201111007", "2026-05-02", 509, None, "1.5%, FOC -INV-000307 (12 CTN)"),   # on the item's first row
+        ("4201111007", "2026-05-03", 303, None, ""),
+        ("4201111009", "2026-04-26", 5, None, "3%, FOC -INV-000307 (189 PCS)"),
+        ("4201111009", "2026-04-29", 52, None, ""),
+        ("4201111009", "2026-05-03", 65, None, ""),
+        ("4201111009", "2026-05-04", 94, 9, ""),
+    ]
+
+
+def test_delivery_remark_on_the_deli_note_is_used_too():
+    from app.delivery import build_report, packing_list_draft
+    po, inv, do, inv_m, do_m = _phwer_htwe()
+    for line in inv.lines:
+        line.remark = None
+    do.lines[2].remark = "Damaged 2 ctn replaced"
+    rep = build_report(po, [do], [do_m], [], [80, 30, 30, 30, 30], invoices=[inv], inv_matches=inv_m)
+    assert rep["items"][0]["doc_remarks"] == ["Damaged 2 ctn replaced"] and rep["items"][1]["doc_remarks"] == []
+    pl = packing_list_draft(po, [do], [do_m], None, rep, [inv])
+    assert pl["lines"][0]["remarks"] == "Damaged 2 ctn replaced"
+
 # ---------------------------------------------------------------- several invoices in one check
 
 def test_multiple_invoice_files_pages_and_totals():

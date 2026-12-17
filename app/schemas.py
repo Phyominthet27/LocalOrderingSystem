@@ -18,6 +18,7 @@ class POLine(BaseModel):
     qty_ctn: Optional[float] = None
     price_pcs: Optional[float] = None
     price_ctn: Optional[float] = None
+    remark: Optional[str] = None  # the line's Remark column, e.g. "1.5% replacement stock for MKT"
 
 
 class PurchaseOrder(BaseModel):
@@ -46,6 +47,7 @@ class InvoiceLine(BaseModel):
     price_ctn: Optional[float] = None
     unclear: bool = False  # AI could not read this line with confidence (e.g. handwriting)
     invoice_ref: Optional[str] = None  # which invoice this line came from (set when several invoices are checked)
+    remark: Optional[str] = None  # the line's Remark column, e.g. "1.5%, FOC -INV-000307"
 
 
 class Invoice(BaseModel):
@@ -73,6 +75,7 @@ class DeliveryOrderLine(BaseModel):
     qty_pcs: Optional[float] = None
     qty_ctn: Optional[float] = None
     unclear: bool = False
+    remark: Optional[str] = None  # the line's Remark column, e.g. "FOC"
 
 
 class DeliveryOrder(BaseModel):

@@ -900,14 +900,37 @@ $("#btn-track").addEventListener("click", async () => {
 });
 
 const STATE_LABEL = { complete: "Complete", partial: "In progress", open: "Not delivered", over: "Over-delivered", unknown: "Check PO" };
+// One chip per deli note: its lines for this item (batches, or the FOC part) are added together
+function deliveryChips(list) {
+  const byDo = new Map();
+  for (const d of list) {
+    const k = `${d.source}|${d.do_no}`;
+    if (!byDo.has(k)) byDo.set(k, { ...d, qty: 0, parts: [] });
+    const g = byDo.get(k);
+    g.qty = Math.round((g.qty + (d.qty || 0)) * 1e4) / 1e4;
+    g.parts.push(d);
+  }
+  return [...byDo.values()].map((g) => {
+    const n = g.parts.length;
+    const batches = new Set(g.parts.map((p) => `${p.mfg_date || ""}|${p.exp_date || ""}`)).size === n;
+    const tip = `${g.do_no}\n` + [g.source === "history" ? "Saved earlier" : "This delivery", g.do_date ? fmtDate(g.do_date) : ""].filter(Boolean).join(" · ")
+      + (n > 1 ? "\n" + g.parts.map((p) => `${fmt(p.qty)}${p.mfg_date ? `  (MFG ${fmtDate(p.mfg_date)})` : ""}`).join("\n") : "");
+    return `<span class="dchip ${g.source}" title="${esc(tip)}">${g.source === "history" ? "⟲ " : ""}<span class="dchip-name">${esc(g.do_no)}</span>: <b>${fmt(g.qty)}</b>${n > 1 ? `<span class="dchip-n">${n} ${batches ? "batches" : "lines"}</span>` : ""}</span>`;
+  }).join("");
+}
 function itemRow(it, i) {
   const alt = (a) => (a ? `<div class="sub">≈ ${fmt(a.qty)} ${a.unit}</div>` : "");
   const w = Math.min(it.progress ?? 0, 100);
   const remCls = it.remaining == null ? "" : it.remaining > 0 ? "warn-text" : it.remaining < 0 ? "red-text" : "ok-text";
+  const parts = it.po_lines || [];
+  const multi = parts.length > 1;
+  const partsTip = parts.map((l) => `${fmt(l.ordered)} ${it.unit}${l.remark ? " - " + l.remark : ""}`).join("\n");
+  const remarks = it.doc_remarks || [];
   return `<tr class="${it.state === "over" ? "unusual" : ""}" style="--i:${i}">
-    <td><div class="strong">${esc(it.description)}</div><div class="sub">${esc(it.sap_code || "")}${it.packing_size ? " · " + esc(it.packing_size) : ""}</div></td>
-    <td class="num">${fmt(it.ordered)} <span class="unit">${esc(it.unit)}</span>${alt(it.ordered_alt)}</td>
-    <td><div class="dchips">${it.deliveries.length ? it.deliveries.map((d) => `<span class="dchip ${d.source}" title="${d.source === "history" ? "Saved earlier" : "This delivery"}${d.do_date ? " · " + fmtDate(d.do_date) : ""}">${d.source === "history" ? "⟲ " : ""}${esc(d.do_no)}: <b>${fmt(d.qty)}</b></span>`).join("") : '<span class="sub">none yet</span>'}</div></td>
+    <td><div class="strong">${esc(it.description)}</div><div class="sub">${esc(it.sap_code || "")}${it.packing_size ? " · " + esc(it.packing_size) : ""}${multi ? ` · <span class="pill lines-pill" title="${esc(`The same item is on ${parts.length} PO lines - added together:\n${partsTip}`)}">${parts.length} PO lines</span>` : ""}</div>
+      ${remarks.length ? `<div class="item-remark" title="Remark printed on the invoice / deli note">${remarks.map(esc).join("<br>")}</div>` : ""}</td>
+    <td class="num">${fmt(it.ordered)} <span class="unit">${esc(it.unit)}</span>${alt(it.ordered_alt)}${multi ? `<div class="sub po-parts" title="${esc(partsTip)}">${parts.map((l) => fmt(l.ordered)).join(" + ")}</div>` : ""}</td>
+    <td><div class="dchips">${it.deliveries.length ? deliveryChips(it.deliveries) : '<span class="sub">none yet</span>'}</div></td>
     <td class="num strong">${fmt(it.delivered)} <span class="unit">${esc(it.unit)}</span>${alt(it.delivered_alt)}</td>
     <td class="num ${remCls}">${fmt(it.remaining)} <span class="unit">${esc(it.unit)}</span>${alt(it.remaining_alt)}</td>
     <td><div class="bar ${it.state === "complete" ? "complete" : it.state === "over" ? "over" : ""}"><i data-w="${w}"></i></div>

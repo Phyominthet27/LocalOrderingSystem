@@ -18,6 +18,9 @@ PO balance), and generates the **Packing List (to WH)** Excel file from the deli
    loose pcs), the deli note date as Deli date, storage temperature from the master data, and a remark from the
    delivery count ("1st Time Delivery", "2nd Time Delivery", ... "Final Delivery" when the PO is complete, "Full
    Delivery" when one delivery did it). The same deli note number twice (e.g. its PDF and its Excel) counts once.
+   The **Remarks** column is filled from the Remark printed on the invoice or deli note line (e.g. "1.5%, FOC
+   -INV-000307"), on the item's first row; when the item has several lines on that document, the part it is for is
+   added: "1.5%, FOC -INV-000307 (12 CTN)".
    The user edits it, then downloads the Excel file; it is saved with the delivery check in History. If any check
    **fails**, the user must tick a confirmation box before generating.
 4. **Send email** (next to Generate): enter **To** and **CC** (several addresses with commas), check the subject and
@@ -70,6 +73,9 @@ shown with a **red remark** and counted as "Unusual prices". Prices are compared
 ### Delivery Check (modules 5 and 7)
 Upload the PO (or pick a PO already saved in History), the **supplier invoice** and the **deli note** of a delivery.
 Deli notes can be PDF, photos or **Excel/CSV** files.
+An item ordered on **several PO lines** (e.g. 800 CTN + 12 CTN replacement stock / FOC) is **one item**: the lines are
+added together (812 CTN) and every step below uses the total, so one delivery of 509 + 303 CTN completes it. A deli
+note line with cartons and loose pieces (94 CTN + 9 PCS) counts as 94.3 CTN at 30 pcs/ctn.
 1. **Invoice ⇄ deli note**: for every item the product and the quantity are compared (converted with pieces per
    carton when one is in PCS and the other in CTN). A quantity printed **without a unit** is read as PCS or CTN from
    evidence: its price is the PO price per PCS/CTN, it equals the other document, the master data's

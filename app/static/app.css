@@ -456,6 +456,9 @@ table.tbl { width: 100%; border-collapse: separate; border-spacing: 0 7px; }
 table.lines { min-width: 1140px; }
 table.lines td:last-child { min-width: 300px; }
 table.prog { min-width: 1060px; }
+table.prog td:first-child { min-width: 250px; }
+/* A long deli note file name is shortened in its chip (full name on hover), so the quantity stays visible */
+.dchip-name { display: inline-block; max-width: 230px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 table.prices { min-width: 860px; }
 .tbl th { font: 700 10.5px var(--font); letter-spacing: .08em; text-transform: uppercase; color: var(--dim); text-align: left; padding: 2px 12px; white-space: nowrap; }
 .tbl td { padding: 13px 12px; background: var(--fill); vertical-align: top; border-top: 1px solid var(--stroke); border-bottom: 1px solid var(--stroke); transition: background .25s; }
@@ -494,6 +497,11 @@ table.prices { min-width: 860px; }
 .dchip { font: 500 11.5px var(--mono); padding: 3px 9px; border-radius: 8px; background: rgba(34, 211, 238, .1); border: 1px solid rgba(34, 211, 238, .3); color: var(--cyan-ink); white-space: nowrap; }
 .dchip.history { background: rgba(139, 92, 246, .14); border-color: rgba(139, 92, 246, .35); color: var(--violet-ink); }
 .dchip b { color: var(--ink); }
+.dchip-n { margin-left: 7px; padding-left: 7px; border-left: 1px solid currentColor; font: 600 10.5px var(--font); opacity: .75; }
+/* An item on several PO lines (e.g. 800 + 12 FOC) is one row: the parts and the document remark */
+.po-parts { margin-top: 2px; font-family: var(--mono); }
+.item-remark { display: inline-block; margin-top: 6px; padding: 3px 9px; border-radius: 8px; font-size: 12px; font-weight: 600;
+  background: rgba(245, 158, 11, .12); border: 1px solid rgba(245, 158, 11, .32); color: var(--warn-ink, #92400e); }
 .ring { width: 168px; height: 168px; position: relative; flex-shrink: 0; }
 .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); overflow: visible; }
 .ring circle { fill: none; stroke-width: 13; }

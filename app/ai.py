@@ -79,6 +79,7 @@ PO_SCHEMA = _obj({
         "amount": _NUM,
         "packing_size": _STR,
         **_UNIT_FIELDS,
+        "remark": _STR,
     })},
 })
 
@@ -104,6 +105,7 @@ INVOICE_SCHEMA = _obj({
         "batch_no": _STR,
         **_UNIT_FIELDS,
         "unclear": {"type": "boolean"},
+        "remark": _STR,
     })},
 })
 
@@ -141,6 +143,7 @@ DO_SCHEMA = _obj({
         "batch_no": _STR,
         "quantities_by_unit": _UNIT_LIST,
         "unclear": {"type": "boolean"},
+        "remark": _STR,
     })},
 })
 
@@ -161,6 +164,9 @@ COMMON_RULES = """Rules:
 - Dates must be YYYY-MM-DD. If only month/year is given, use the first day of the month.
 - Keep SAP codes and PO numbers as strings, preserving leading zeros.
 - packing_size is the pack configuration such as "1x60", "12x24" or "6x4x50g" when shown; otherwise null.
+- remark is the text in the line's own Remark / Note column (e.g. "1.5%, FOC -INV-000307" or
+  "3% replacement stock for MKT"), copied exactly as printed; "" when the line has none. Do not put
+  document-level notes, totals or the description here.
 - uom is the unit as printed (e.g. PCS, CTN, BOX, PKT, BTL, KG); qty/unit_price/amount are the main values as printed.
 - Also list values by unit, copying numbers exactly as printed (never calculate or convert them):
   prices_by_unit = every unit price shown on the line, each with unit PCS (piece/PC/EA/PKT/BTL) or CTN (carton/case);

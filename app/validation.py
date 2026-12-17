@@ -594,6 +594,11 @@ def rows_from_deli_notes(po: PurchaseOrder, dos: list, matches: List[List[LineMa
     unmatched: List[Dict[str, Any]] = []
     notes: List[Dict[str, Any]] = []
     seen_numbers: set = set()
+    # PO lines of the same item (e.g. 800 CTN + 12 CTN FOC) are one item: its batches are grouped together,
+    # under the item's first PO line.
+    first_line: Dict[str, int] = {}
+    for j, pl in enumerate(po.lines):
+        first_line.setdefault(item_key(pl.sap_code, pl.description), j)
     for d_idx, (do, do_matches) in enumerate(zip(dos, matches)):
         do_id = do.do_no or do.source_file or f"Deli note {d_idx + 1}"
         by_line = {m.invoice_index: m for m in do_matches}
@@ -629,6 +634,7 @@ def rows_from_deli_notes(po: PurchaseOrder, dos: list, matches: List[List[LineMa
                 continue
             info["matched"] += 1
             info["dated"] += bool(dl.mfg_date or dl.exp_date)
+            p = first_line[item_key(po_line.sap_code, po_line.description)]
             g = groups.setdefault((p, dl.mfg_date or "", dl.exp_date or ""),
                                   {"pack": pack, "total_pcs": 0.0, "ctn": 0.0, "pcs": 0.0, "dos": [], "batches": []})
             if pack:
